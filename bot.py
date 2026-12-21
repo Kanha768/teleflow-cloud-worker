@@ -3,9 +3,10 @@ import json
 import logging
 import os
 import re
+import sys
 from collections import deque
 from datetime import datetime, timezone
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 
 from telethon import TelegramClient, events
@@ -22,19 +23,21 @@ from telethon.utils import get_peer_id
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
+    stream=sys.stdout,
+    force=True,
 )
 logger = logging.getLogger("teleflow-worker")
 
 # ---------------------------------------------------------------------------
 # Environment Variables (automatically injected by TeleFlow Cloud via Render)
 # ---------------------------------------------------------------------------
-API_ID = int(os.environ["API_ID"].strip())
-API_HASH = os.environ["API_HASH"].strip()
-SESSION_STRING = os.environ["SESSION_STRING"].strip()
-RAW_SOURCE_CHANNEL = os.environ["SOURCE_CHANNEL"].strip()
+RAW_API_ID = os.environ.get("API_ID", "").strip()
+API_HASH = os.environ.get("API_HASH", "").strip()
+SESSION_STRING = os.environ.get("SESSION_STRING", "").strip()
+RAW_SOURCE_CHANNEL = os.environ.get("SOURCE_CHANNEL", "").strip()
 RAW_CONVERTER_BOT = os.environ.get("CONVERTER_BOT", "").strip()
 RAW_TARGETS = os.environ.get("TARGET_CHANNELS_JSON", "[]").strip()
-PORT = int(os.environ.get("PORT", "10000"))
+PORT = int(os.environ.get("PORT", "10000") or "10000")
 
 # Matches full http(s) URLs, t.me links, and bare domain/path links
 # (e.g. diskwala.com/app/abc, teraboxapp.com/s/123, www.example.com/x)
@@ -219,6 +222,7 @@ ACTIVE_TARGETS = load_active_targets(RAW_TARGETS)
 
 RUNTIME_STATS: dict = {
     "status": "starting",
+    "startedAt": utc_now_iso(),
     "connectedAs": None,
     "sourceChannelInput": RAW_SOURCE_CHANNEL,
     "sourceResolvedId": None,
@@ -245,6 +249,12 @@ RUNTIME_STATS: dict = {
 # Lightweight HTTP Health & Diagnostics Server (Render free Web Service)
 # ---------------------------------------------------------------------------
 class HealthHandler(BaseHTTPRequestHandler):
+    def do_HEAD(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
     def do_GET(self):
         snapshot = {
             **RUNTIME_STATS,
@@ -253,6 +263,7 @@ class HealthHandler(BaseHTTPRequestHandler):
         payload = json.dumps(snapshot, indent=2).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
@@ -262,7 +273,7 @@ class HealthHandler(BaseHTTPRequestHandler):
 
 
 def start_health_server():
-    server = HTTPServer(("0.0.0.0", PORT), HealthHandler)
+    server = ThreadingHTTPServer(("0.0.0.0", PORT), HealthHandler)
     logger.info("Health server listening on port %s", PORT)
     server.serve_forever()
 
@@ -497,24 +508,40 @@ async def send_to_target(
         return False
 
 
+async def hold_health_server_on_error(message: str) -> None:
+    RUNTIME_STATS["status"] = "error"
+    RUNTIME_STATS["lastError"] = message
+    record_event(f"FATAL: {message}")
+    logger.error("Keeping health server online to report error: %s", message)
+    await asyncio.Event().wait()
+
+
 async def main():
     Thread(target=start_health_server, daemon=True).start()
 
-    if SOURCE_PEER is None:
-        RUNTIME_STATS["status"] = "error"
-        RUNTIME_STATS["lastError"] = "SOURCE_CHANNEL env var is empty or invalid."
-        raise RuntimeError("SOURCE_CHANNEL env var is empty or invalid.")
+    try:
+        if not RAW_API_ID or not RAW_API_ID.isdigit():
+            raise RuntimeError("API_ID env var is missing or not a valid number.")
+        api_id = int(RAW_API_ID)
+        if not API_HASH:
+            raise RuntimeError("API_HASH env var is missing.")
+        if not SESSION_STRING:
+            raise RuntimeError("SESSION_STRING env var is missing. Generate it in TeleFlow Cloud.")
+        if SOURCE_PEER is None:
+            raise RuntimeError("SOURCE_CHANNEL env var is empty or invalid.")
 
-    client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
-    await client.connect()
-    if not await client.is_user_authorized():
-        RUNTIME_STATS["status"] = "error"
-        RUNTIME_STATS["lastError"] = (
-            "SESSION_STRING is invalid or expired. Regenerate it in TeleFlow Cloud."
-        )
-        raise RuntimeError(RUNTIME_STATS["lastError"])
+        client = TelegramClient(StringSession(SESSION_STRING), api_id, API_HASH)
+        await client.connect()
+        if not await client.is_user_authorized():
+            raise RuntimeError(
+                "SESSION_STRING is invalid or expired. Regenerate it in TeleFlow Cloud."
+            )
 
-    me = await client.get_me()
+        me = await client.get_me()
+    except Exception as exc:
+        await hold_health_server_on_error(str(exc))
+        return
+
     RUNTIME_STATS["connectedAs"] = f"{me.first_name or ''} (id={me.id})".strip()
     record_event(f"Connected as {RUNTIME_STATS['connectedAs']}")
 
