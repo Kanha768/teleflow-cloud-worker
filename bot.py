@@ -17,6 +17,7 @@ from telethon.tl.types import (
     MessageMediaUnsupported,
     MessageMediaWebPage,
 )
+from telethon.utils import get_peer_id
 
 logging.basicConfig(
     level=logging.INFO,
@@ -35,15 +36,34 @@ RAW_CONVERTER_BOT = os.environ.get("CONVERTER_BOT", "").strip()
 RAW_TARGETS = os.environ.get("TARGET_CHANNELS_JSON", "[]").strip()
 PORT = int(os.environ.get("PORT", "10000"))
 
-URL_REGEX = re.compile(r"https?://\S+", re.IGNORECASE)
+# Matches full http(s) URLs, t.me links, and bare domain/path links
+# (e.g. diskwala.com/app/abc, teraboxapp.com/s/123, www.example.com/x)
+URL_REGEX = re.compile(
+    r"(?:https?://\S+|(?:www\.)?(?:t\.me|diskwala\w*\.\w+|terabox\w*\.\w+|1024terabox\.\w+|mdisk\w*\.\w+|pdisk\w*\.\w+|bit\.ly|tinyurl\.com|[a-z0-9-]+\.(?:com|in|net|org|io|co|me|app|link|xyz|site|online|vip|live|pro|click|top))/\S+)",
+    re.IGNORECASE,
+)
+
 TRANSIENT_BOT_RE = re.compile(
     r"(processing|converting|please wait|generating|fetching|loading|shortening|working on it|wait a (?:sec|second|moment)|⏳|🔄)",
     re.IGNORECASE,
 )
 
+TRAILING_PUNCT = ".,;:!?)]}>\"'"
+
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def clean_url_token(raw: str) -> str:
+    url = raw.strip().rstrip(TRAILING_PUNCT)
+    return url
+
+
+def ensure_url_scheme(url: str) -> str:
+    if re.match(r"^https?://", url, flags=re.IGNORECASE):
+        return url
+    return f"https://{url}"
 
 
 def normalize_bot_username(raw: str) -> str:
@@ -61,7 +81,6 @@ def normalize_peer_value(raw: str) -> int | str | None:
     value = value.split("?")[0].strip("/")
     if value.startswith("@"):
         return value.lstrip("@")
-    # Numeric channel/group ID (handle with or without -100 prefix)
     if re.fullmatch(r"-?\d+", value):
         num = int(value)
         if num > 0 and len(value) >= 9:
@@ -123,49 +142,70 @@ def is_sendable_media(msg) -> bool:
     return True
 
 
-def is_transient_bot_status(text: str) -> bool:
-    cleaned = (text or "").strip()
-    if not cleaned:
-        return True
-    # If the message already contains a URL, treat it as a real response.
-    if URL_REGEX.search(cleaned):
-        return False
-    return bool(TRANSIENT_BOT_RE.search(cleaned)) and len(cleaned) <= 180
-
-
 def extract_text_and_urls(msg) -> tuple[str, list[str]]:
     text = (getattr(msg, "raw_text", None) or getattr(msg, "message", None) or "").strip()
-    urls: list[str] = []
+    raw_urls: list[str] = []
 
     if text:
-        urls.extend(URL_REGEX.findall(text))
+        raw_urls.extend(URL_REGEX.findall(text))
 
     for entity in getattr(msg, "entities", None) or []:
         if isinstance(entity, MessageEntityTextUrl) and getattr(entity, "url", None):
-            urls.append(entity.url)
+            raw_urls.append(str(entity.url))
 
     markup = getattr(msg, "reply_markup", None)
     for row in getattr(markup, "rows", None) or []:
         for btn in getattr(row, "buttons", None) or []:
             btn_url = getattr(btn, "url", None)
             if btn_url:
-                urls.append(btn_url)
+                raw_urls.append(str(btn_url))
 
-    # Deduplicate while preserving order
     seen: set[str] = set()
     unique_urls: list[str] = []
-    for u in urls:
-        if u not in seen:
-            seen.add(u)
-            unique_urls.append(u)
+    for raw in raw_urls:
+        cleaned = clean_url_token(raw)
+        if not cleaned:
+            continue
+        if cleaned not in seen:
+            seen.add(cleaned)
+            unique_urls.append(cleaned)
 
-    # Append hidden hyperlink / button URLs if they are not already visible in text
+    # Include hidden hyperlink / inline-button URLs in text if not visibly present
     missing_urls = [u for u in unique_urls if u not in text]
     if missing_urls:
         suffix = "\n".join(missing_urls)
         text = f"{text}\n\n{suffix}".strip() if text else suffix
 
     return text, unique_urls
+
+
+def is_transient_bot_status(text: str, urls: list[str]) -> bool:
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return True
+    if urls:
+        return False
+    return bool(TRANSIENT_BOT_RE.search(cleaned)) and len(cleaned) <= 220
+
+
+def apply_converted_reply(
+    original_text: str,
+    original_urls: list[str],
+    bot_reply_text: str,
+    bot_reply_urls: list[str],
+) -> str:
+    """
+    If the converter bot returned the same number of links as we sent (e.g. just
+    converted URLs), replace each original URL in-place so the caption/title is
+    preserved. Otherwise, use the bot's full formatted reply.
+    """
+    if bot_reply_urls and len(bot_reply_urls) == len(original_urls) and original_text:
+        updated = original_text
+        for old_url, new_url in zip(original_urls, bot_reply_urls):
+            updated = updated.replace(old_url, new_url)
+        if updated != original_text:
+            return updated
+    return bot_reply_text
 
 
 def record_event(message: str) -> None:
@@ -184,16 +224,20 @@ RUNTIME_STATS: dict = {
     "sourceResolvedId": None,
     "sourceTitle": None,
     "converterBot": f"@{CONVERTER_BOT}" if CONVERTER_BOT else None,
+    "converterBotId": None,
     "converterResolved": False,
     "activeTargets": len(ACTIVE_TARGETS),
     "resolvedTargets": [],
     "postsSeen": 0,
+    "postsSentToBot": 0,
     "postsConverted": 0,
     "postsForwarded": 0,
     "lastPostAt": None,
+    "lastBotReplyAt": None,
+    "lastBotReplyPreview": None,
     "lastForwardedAt": None,
     "lastError": None,
-    "recentEvents": deque(maxlen=15),
+    "recentEvents": deque(maxlen=20),
 }
 
 
@@ -224,9 +268,152 @@ def start_health_server():
 
 
 # ---------------------------------------------------------------------------
-# Telegram Entity Resolution, Link Conversion & Multi-Channel Router
+# Queue-Based Converter Bridge (Replaces fragile client.conversation)
 # ---------------------------------------------------------------------------
 converter_lock = asyncio.Lock()
+converter_reply_queue: asyncio.Queue = asyncio.Queue()
+tracked_converter_ids: set[int] = set()
+
+
+def drain_queue(q: asyncio.Queue) -> None:
+    while not q.empty():
+        try:
+            q.get_nowait()
+        except asyncio.QueueEmpty:
+            break
+
+
+async def wait_for_converter_reply(
+    min_msg_id: int,
+    timeout_seconds: float = 35.0,
+) -> tuple[str, list[str], bool]:
+    """Wait on the bot reply queue for a non-transient reply containing URLs or text."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_seconds
+    tracked_transient_ids: set[int] = set()
+    last_text = ""
+    last_urls: list[str] = []
+
+    while True:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            break
+        try:
+            kind, reply_msg = await asyncio.wait_for(
+                converter_reply_queue.get(), timeout=remaining
+            )
+        except asyncio.TimeoutError:
+            break
+
+        msg_id = getattr(reply_msg, "id", 0)
+        # Accept new messages sent AFTER our outgoing prompt, or edits to a
+        # transient status message the bot already sent after our prompt.
+        if kind == "new" and msg_id <= min_msg_id:
+            continue
+        if kind == "edit" and msg_id <= min_msg_id and msg_id not in tracked_transient_ids:
+            continue
+
+        reply_text, reply_urls = extract_text_and_urls(reply_msg)
+        RUNTIME_STATS["lastBotReplyAt"] = utc_now_iso()
+        RUNTIME_STATS["lastBotReplyPreview"] = (reply_text or "")[:160]
+
+        if is_transient_bot_status(reply_text, reply_urls):
+            tracked_transient_ids.add(msg_id)
+            record_event(
+                f"Bot @{CONVERTER_BOT} status ({kind}): {(reply_text or '<empty>')[:80]}"
+            )
+            continue
+
+        last_text = reply_text
+        last_urls = reply_urls
+        if reply_urls:
+            return reply_text, reply_urls, True
+
+        # Wait briefly in case the bot follows a text header with a link message
+        deadline = min(deadline, loop.time() + 4.0)
+
+    return last_text, last_urls, bool(last_text)
+
+
+async def send_and_wait_bot(
+    client: TelegramClient,
+    converter_entity,
+    payload_text: str,
+    timeout_seconds: float = 35.0,
+) -> tuple[str, list[str], bool]:
+    drain_queue(converter_reply_queue)
+    sent_msg = await client.send_message(
+        converter_entity,
+        payload_text,
+        link_preview=False,
+    )
+    RUNTIME_STATS["postsSentToBot"] += 1
+    record_event(f"Sent to @{CONVERTER_BOT} (msg_id={sent_msg.id}): {payload_text[:80]}")
+    return await wait_for_converter_reply(sent_msg.id, timeout_seconds=timeout_seconds)
+
+
+async def convert_via_bot(
+    client: TelegramClient,
+    converter_entity,
+    original_text: str,
+    urls: list[str],
+) -> tuple[str, bool]:
+    if not converter_entity:
+        record_event(f"Skipping conversion: CONVERTER_BOT (@{CONVERTER_BOT}) not resolved.")
+        return original_text, False
+    if not urls:
+        return original_text, False
+
+    async with converter_lock:
+        try:
+            # Pass 1: Send clean normalized URLs directly (works with @DiskWalaBot,
+            # TeraBox, MDisk, and link shortener bots that choke on long captions).
+            normalized_urls = [ensure_url_scheme(u) for u in urls]
+            url_payload = "\n".join(normalized_urls)
+            reply_text, reply_urls, ok = await send_and_wait_bot(
+                client, converter_entity, url_payload, timeout_seconds=35.0
+            )
+            if ok and reply_urls:
+                final_text = apply_converted_reply(
+                    original_text, urls, reply_text, reply_urls
+                )
+                return final_text, True
+
+            # Pass 2: If Pass 1 produced no URLs, retry by sending the full post text
+            # (some converter bots expect full caption formatting).
+            if original_text.strip() and original_text.strip() != url_payload.strip():
+                record_event(
+                    f"No URL from @{CONVERTER_BOT} on Pass 1; retrying with full post text..."
+                )
+                reply_text2, reply_urls2, ok2 = await send_and_wait_bot(
+                    client, converter_entity, original_text, timeout_seconds=30.0
+                )
+                if ok2 and reply_urls2:
+                    final_text2 = apply_converted_reply(
+                        original_text, urls, reply_text2, reply_urls2
+                    )
+                    return final_text2, True
+                if ok2 and reply_text2:
+                    return reply_text2, True
+
+            if ok and reply_text:
+                return reply_text, True
+
+            RUNTIME_STATS["lastError"] = (
+                f"Converter @{CONVERTER_BOT} returned no converted URL."
+            )
+            record_event(
+                f"WARNING: @{CONVERTER_BOT} returned no converted URL; forwarding original post."
+            )
+        except FloodWaitError as exc:
+            RUNTIME_STATS["lastError"] = f"FloodWait {exc.seconds}s on @{CONVERTER_BOT}"
+            record_event(f"FloodWait ({exc.seconds}s) while messaging @{CONVERTER_BOT}.")
+            await asyncio.sleep(min(exc.seconds, 30))
+        except Exception as exc:
+            RUNTIME_STATS["lastError"] = f"Converter @{CONVERTER_BOT}: {exc}"
+            record_event(f"Converter @{CONVERTER_BOT} error: {exc}")
+
+    return original_text, False
 
 
 async def resolve_peer_safe(client: TelegramClient, peer: int | str, label: str):
@@ -243,88 +430,12 @@ async def resolve_peer_safe(client: TelegramClient, peer: int | str, label: str)
     last_exc = None
     for candidate in attempts:
         try:
-            entity = await client.get_entity(candidate)
-            return entity
+            return await client.get_entity(candidate)
         except Exception as exc:
             last_exc = exc
     logger.warning("Could not resolve %s (%s): %s", label, peer, last_exc)
     RUNTIME_STATS["lastError"] = f"Resolve {label} ({peer}): {last_exc}"
     return None
-
-
-async def extract_bot_reply_text(reply_msg) -> str:
-    text, _ = extract_text_and_urls(reply_msg)
-    return text.strip()
-
-
-async def convert_via_bot(
-    client: TelegramClient,
-    converter_entity,
-    source_text: str,
-    urls: list[str],
-    fallback_text: str,
-) -> tuple[str, bool]:
-    if not converter_entity or not urls:
-        return fallback_text, False
-
-    payload_text = source_text or "\n".join(urls)
-
-    async with converter_lock:
-        try:
-            async with client.conversation(converter_entity, timeout=40) as conv:
-                await conv.send_message(payload_text, link_preview=False)
-                reply = await conv.get_response(timeout=35)
-                reply_text = await extract_bot_reply_text(reply)
-
-                # Many converter bots (like @DiskWalaBot) first reply with
-                # "Processing..." and then either edit that message OR send a
-                # follow-up message containing the real converted link.
-                for _ in range(3):
-                    if not is_transient_bot_status(reply_text):
-                        break
-                    logger.info(
-                        "Bot @%s sent transient status (%r); waiting for final link...",
-                        CONVERTER_BOT,
-                        reply_text[:80],
-                    )
-                    wait_next = asyncio.create_task(conv.get_response(timeout=30))
-                    wait_edit = asyncio.create_task(
-                        conv.get_edit(message=reply, timeout=30)
-                    )
-                    done, pending = await asyncio.wait(
-                        {wait_next, wait_edit},
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    for task in pending:
-                        task.cancel()
-                    await asyncio.gather(*pending, return_exceptions=True)
-                    try:
-                        updated_msg = next(iter(done)).result()
-                    except Exception:
-                        break
-                    updated_text = await extract_bot_reply_text(updated_msg)
-                    if updated_text:
-                        reply = updated_msg
-                        reply_text = updated_text
-
-                if reply_text and not is_transient_bot_status(reply_text):
-                    return reply_text, True
-
-                record_event(
-                    f"Converter @{CONVERTER_BOT} returned no final link; using original text."
-                )
-        except asyncio.TimeoutError:
-            RUNTIME_STATS["lastError"] = f"Converter @{CONVERTER_BOT} timed out"
-            record_event(f"Converter @{CONVERTER_BOT} timed out; using original text.")
-        except FloodWaitError as exc:
-            RUNTIME_STATS["lastError"] = f"FloodWait {exc.seconds}s on @{CONVERTER_BOT}"
-            record_event(f"FloodWait ({exc.seconds}s) while messaging @{CONVERTER_BOT}.")
-            await asyncio.sleep(min(exc.seconds, 30))
-        except Exception as exc:
-            RUNTIME_STATS["lastError"] = f"Converter @{CONVERTER_BOT}: {exc}"
-            record_event(f"Converter @{CONVERTER_BOT} error: {exc}")
-
-    return fallback_text, False
 
 
 async def send_to_target(
@@ -366,7 +477,11 @@ async def send_to_target(
         await asyncio.sleep(min(exc.seconds, 30))
         try:
             if has_media:
-                await client.send_file(dest_entity, file=original_msg.media, caption=final_text[:1024])
+                await client.send_file(
+                    dest_entity,
+                    file=original_msg.media,
+                    caption=final_text[:1024],
+                )
             elif final_text:
                 await client.send_message(dest_entity, final_text, link_preview=True)
             else:
@@ -410,11 +525,9 @@ async def main():
     except Exception as exc:
         logger.warning("get_dialogs warning (continuing): %s", exc)
 
-    # Resolve source channel entity
+    # Resolve source channel
     source_entity = await resolve_peer_safe(client, SOURCE_PEER, "SOURCE_CHANNEL")
     if source_entity is not None:
-        from telethon.utils import get_peer_id
-
         resolved_source_id = get_peer_id(source_entity)
         RUNTIME_STATS["sourceResolvedId"] = resolved_source_id
         RUNTIME_STATS["sourceTitle"] = getattr(source_entity, "title", None) or getattr(
@@ -433,24 +546,45 @@ async def main():
             "Make sure this Telegram account has joined the source channel."
         )
 
-    # Resolve converter bot entity
+    # Resolve converter bot and register dedicated NewMessage + MessageEdited hooks
     converter_entity = None
     if CONVERTER_BOT:
         converter_entity = await resolve_peer_safe(client, CONVERTER_BOT, "CONVERTER_BOT")
-        RUNTIME_STATS["converterResolved"] = converter_entity is not None
         if converter_entity is not None:
-            record_event(f"Converter bot ready: @{CONVERTER_BOT}")
+            bot_peer_id = get_peer_id(converter_entity)
+            tracked_converter_ids.add(bot_peer_id)
+            tracked_converter_ids.add(getattr(converter_entity, "id", bot_peer_id))
+            RUNTIME_STATS["converterBotId"] = bot_peer_id
+            RUNTIME_STATS["converterResolved"] = True
+            record_event(f"Converter bot ready: @{CONVERTER_BOT} (id={bot_peer_id})")
         else:
             record_event(
                 f"WARNING: Could not resolve converter bot @{CONVERTER_BOT}. "
                 "Open Telegram and press /start on the bot once."
             )
 
-    # Resolve active target channels once at boot (and lazily retry on send)
+    @client.on(events.NewMessage(incoming=True))
+    async def on_converter_new_message(event):
+        if not tracked_converter_ids:
+            return
+        if event.chat_id in tracked_converter_ids or event.sender_id in tracked_converter_ids:
+            await converter_reply_queue.put(("new", event.message))
+
+    @client.on(events.MessageEdited(incoming=True))
+    async def on_converter_edited_message(event):
+        if not tracked_converter_ids:
+            return
+        if event.chat_id in tracked_converter_ids or event.sender_id in tracked_converter_ids:
+            await converter_reply_queue.put(("edit", event.message))
+
+    # Resolve active target channels
     resolved_targets: list[dict] = []
+    target_match_ids: set[int | str] = set()
     for t in ACTIVE_TARGETS:
         entity = await resolve_peer_safe(client, t["peer"], f"target:{t['name']}")
         resolved_targets.append({**t, "entity": entity})
+        if entity is not None:
+            target_match_ids |= peer_match_candidates(get_peer_id(entity))
         RUNTIME_STATS["resolvedTargets"].append(
             {
                 "name": t["name"],
@@ -470,11 +604,13 @@ async def main():
     RUNTIME_STATS["status"] = "running"
 
     @client.on(events.NewMessage())
-    async def on_any_new_message(event):
+    async def on_source_post(event):
+        nonlocal converter_entity
         chat_id = event.chat_id
-        # Compare normalized numeric chat_id against all candidate forms
+        # Never loop on our own bot messages or target channels
+        if chat_id in tracked_converter_ids:
+            return
         if chat_id not in source_match_ids:
-            # Also match username if SOURCE_CHANNEL was given as @username
             if isinstance(SOURCE_PEER, str):
                 chat = await event.get_chat()
                 uname = (getattr(chat, "username", "") or "").lower()
@@ -482,6 +618,9 @@ async def main():
                     return
             else:
                 return
+        # Guard against accidentally setting source == target
+        if chat_id in target_match_ids and event.out:
+            return
 
         msg = event.message
         RUNTIME_STATS["postsSeen"] += 1
@@ -489,22 +628,27 @@ async def main():
 
         original_text, urls = extract_text_and_urls(msg)
         record_event(
-            f"Received post msg_id={msg.id} (chat={chat_id}, urls={len(urls)}, media={is_sendable_media(msg)})"
+            f"Source post msg_id={msg.id} (chat={chat_id}, urls={len(urls)}, media={is_sendable_media(msg)})"
         )
 
         # Retry resolving converter bot lazily if it failed at startup
-        active_converter = converter_entity
-        if active_converter is None and CONVERTER_BOT:
-            active_converter = await resolve_peer_safe(client, CONVERTER_BOT, "CONVERTER_BOT")
-            if active_converter is not None:
+        if converter_entity is None and CONVERTER_BOT:
+            resolved_bot = await resolve_peer_safe(client, CONVERTER_BOT, "CONVERTER_BOT")
+            if resolved_bot is not None:
+                converter_entity = resolved_bot
+                bot_peer_id = get_peer_id(converter_entity)
+                tracked_converter_ids.add(bot_peer_id)
+                tracked_converter_ids.add(getattr(converter_entity, "id", bot_peer_id))
+                RUNTIME_STATS["converterBotId"] = bot_peer_id
                 RUNTIME_STATS["converterResolved"] = True
+                record_event(f"Lazily resolved converter bot @{CONVERTER_BOT} (id={bot_peer_id})")
 
         converted_text, was_converted = await convert_via_bot(
-            client, active_converter, original_text, urls, original_text
+            client, converter_entity, original_text, urls
         )
         if was_converted:
             RUNTIME_STATS["postsConverted"] += 1
-            record_event(f"Converted links via @{CONVERTER_BOT} for msg_id={msg.id}")
+            record_event(f"Converted post msg_id={msg.id} via @{CONVERTER_BOT}")
 
         sent_any = False
         for target in resolved_targets:
@@ -514,6 +658,8 @@ async def main():
                     client, target["peer"], f"target:{target['name']}"
                 )
                 target["entity"] = dest_entity
+                if dest_entity is not None:
+                    target_match_ids |= peer_match_candidates(get_peer_id(dest_entity))
             dest_label = f"{target['name']} ({target['rawId']})"
             if dest_entity is None:
                 record_event(f"Skipping unresolved target {dest_label}")
