@@ -35,14 +35,21 @@ RAW_API_ID = os.environ.get("API_ID", "").strip()
 API_HASH = os.environ.get("API_HASH", "").strip()
 SESSION_STRING = os.environ.get("SESSION_STRING", "").strip()
 RAW_SOURCE_CHANNEL = os.environ.get("SOURCE_CHANNEL", "").strip()
+RAW_SOURCE_CHANNEL_2 = os.environ.get("SOURCE_CHANNEL_2", "").strip()
 RAW_CONVERTER_BOT = os.environ.get("CONVERTER_BOT", "").strip()
+RAW_TERABOX_CONVERTER_BOT = os.environ.get("TERABOX_CONVERTER_BOT", "").strip()
 RAW_TARGETS = os.environ.get("TARGET_CHANNELS_JSON", "[]").strip()
 PORT = int(os.environ.get("PORT", "10000") or "10000")
 
 # Matches full http(s) URLs, t.me links, and bare domain/path links
 # (e.g. diskwala.com/app/abc, teraboxapp.com/s/123, www.example.com/x)
 URL_REGEX = re.compile(
-    r"(?:https?://\S+|(?:www\.)?(?:t\.me|diskwala\w*\.\w+|terabox\w*\.\w+|1024terabox\.\w+|mdisk\w*\.\w+|pdisk\w*\.\w+|bit\.ly|tinyurl\.com|[a-z0-9-]+\.(?:com|in|net|org|io|co|me|app|link|xyz|site|online|vip|live|pro|click|top))/\S+)",
+    r"(?:https?://\S+|(?:www\.)?(?:t\.me|diskwala\w*\.\w+|terabox\w*\.\w+|1024terabox\.\w+|1024tera\.\w+|freeterabox\.\w+|terashare\w*\.\w+|mirrobox\.\w+|nephobox\.\w+|4funbox\.\w+|momerybox\.\w+|tibibox\.\w+|terafileshare\.\w+|mdisk\w*\.\w+|pdisk\w*\.\w+|bit\.ly|tinyurl\.com|[a-z0-9-]+\.(?:com|in|net|org|io|co|me|app|link|xyz|site|online|vip|live|pro|click|top))/\S+)",
+    re.IGNORECASE,
+)
+
+TERABOX_URL_RE = re.compile(
+    r"(?:terabox|1024tera|freeterabox|terashare|mirrobox|nephobox|4funbox|momerybox|tibibox|terafileshare)",
     re.IGNORECASE,
 )
 
@@ -85,6 +92,12 @@ def normalize_peer_value(raw: str) -> int | str | None:
     if value.startswith("@"):
         return value.lstrip("@")
     if re.fullmatch(r"-?\d+", value):
+        # Fix accidental doubled -100100... prefix
+        if re.fullmatch(r"-100100\d{8,}", value):
+            return int(f"-100{value[7:]}")
+        # User omitted leading '-' on a -100... channel ID (e.g. 1004392242798)
+        if re.fullmatch(r"100\d{8,}", value):
+            return int(f"-{value}")
         num = int(value)
         if num > 0 and len(value) >= 9:
             return int(f"-100{value}")
@@ -96,11 +109,18 @@ def peer_match_candidates(peer: int | str) -> set[int | str]:
     candidates: set[int | str] = {peer}
     if isinstance(peer, int):
         s = str(peer)
-        if s.startswith("-100"):
+        if s.startswith("-100100") and len(s) >= 15 and s[7:].isdigit():
+            fixed = int(f"-100{s[7:]}")
+            candidates.add(fixed)
+            candidates.add(int(s[7:]))
+        elif s.startswith("-100"):
             base = s[4:]
             if base.isdigit():
                 candidates.add(int(base))
                 candidates.add(-int(base))
+        elif s.startswith("100") and len(s) >= 11:
+            candidates.add(-peer)
+            candidates.add(int(s[3:]))
         elif peer > 0:
             candidates.add(int(f"-100{peer}"))
             candidates.add(-peer)
@@ -216,8 +236,34 @@ def record_event(message: str) -> None:
     RUNTIME_STATS["recentEvents"].appendleft({"at": utc_now_iso(), "msg": message})
 
 
+def is_terabox_url(url: str) -> bool:
+    return bool(TERABOX_URL_RE.search(url or ""))
+
+
+def split_urls_by_bot(
+    urls: list[str], has_diskwala_bot: bool, has_terabox_bot: bool
+) -> tuple[list[str], list[str]]:
+    """Return (diskwala_urls, terabox_urls) based on URL domain and active bots."""
+    diskwala_urls: list[str] = []
+    terabox_urls: list[str] = []
+    for u in urls:
+        if is_terabox_url(u):
+            if has_terabox_bot:
+                terabox_urls.append(u)
+            elif has_diskwala_bot:
+                diskwala_urls.append(u)
+        else:
+            if has_diskwala_bot:
+                diskwala_urls.append(u)
+            elif has_terabox_bot:
+                terabox_urls.append(u)
+    return diskwala_urls, terabox_urls
+
+
 CONVERTER_BOT = normalize_bot_username(RAW_CONVERTER_BOT)
+TERABOX_CONVERTER_BOT = normalize_bot_username(RAW_TERABOX_CONVERTER_BOT)
 SOURCE_PEER = normalize_peer_value(RAW_SOURCE_CHANNEL)
+SOURCE_PEER_2 = normalize_peer_value(RAW_SOURCE_CHANNEL_2)
 ACTIVE_TARGETS = load_active_targets(RAW_TARGETS)
 
 RUNTIME_STATS: dict = {
@@ -225,13 +271,18 @@ RUNTIME_STATS: dict = {
     "startedAt": utc_now_iso(),
     "connectedAs": None,
     "sourceChannelInput": RAW_SOURCE_CHANNEL,
+    "sourceChannel2Input": RAW_SOURCE_CHANNEL_2,
     "sourceResolvedId": None,
     "sourceTitle": None,
+    "sources": [],
     "sourceLatestMsgId": None,
     "lastPollAt": None,
     "converterBot": f"@{CONVERTER_BOT}" if CONVERTER_BOT else None,
     "converterBotId": None,
     "converterResolved": False,
+    "teraboxConverterBot": f"@{TERABOX_CONVERTER_BOT}" if TERABOX_CONVERTER_BOT else None,
+    "teraboxConverterBotId": None,
+    "teraboxConverterResolved": False,
     "activeTargets": len(ACTIVE_TARGETS),
     "resolvedTargets": [],
     "postsSeen": 0,
@@ -281,11 +332,21 @@ def start_health_server():
 
 
 # ---------------------------------------------------------------------------
-# Queue-Based Converter Bridge (Replaces fragile client.conversation)
+# Queue-Based Converter Bridge (supports DiskWala + TeraBox->DiskWala bots)
 # ---------------------------------------------------------------------------
 converter_lock = asyncio.Lock()
-converter_reply_queue: asyncio.Queue = asyncio.Queue()
-tracked_converter_ids: set[int] = set()
+converter_reply_queues: dict[str, asyncio.Queue] = {
+    "diskwala": asyncio.Queue(),
+    "terabox": asyncio.Queue(),
+}
+tracked_bot_ids: dict[str, set[int]] = {
+    "diskwala": set(),
+    "terabox": set(),
+}
+
+
+def all_tracked_converter_ids() -> set[int]:
+    return tracked_bot_ids["diskwala"] | tracked_bot_ids["terabox"]
 
 
 def drain_queue(q: asyncio.Queue) -> None:
@@ -301,8 +362,12 @@ async def wait_for_converter_reply(
     timeout_seconds: float = 35.0,
     client: TelegramClient | None = None,
     converter_entity=None,
+    bot_key: str = "diskwala",
+    bot_username: str = "",
 ) -> tuple[str, list[str], bool]:
     """Wait on the bot reply queue (with direct get_messages polling fallback)."""
+    queue = converter_reply_queues[bot_key]
+    label = bot_username or CONVERTER_BOT or bot_key
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout_seconds
     tracked_transient_ids: set[int] = set()
@@ -324,7 +389,7 @@ async def wait_for_converter_reply(
         if is_transient_bot_status(reply_text, reply_urls):
             tracked_transient_ids.add(msg_id)
             record_event(
-                f"Bot @{CONVERTER_BOT} status ({kind}): {(reply_text or '<empty>')[:80]}"
+                f"Bot @{label} status ({kind}): {(reply_text or '<empty>')[:80]}"
             )
             return False, "", []
 
@@ -343,7 +408,7 @@ async def wait_for_converter_reply(
         wait_slice = min(remaining, 3.0) if (client and converter_entity) else remaining
         try:
             kind, reply_msg = await asyncio.wait_for(
-                converter_reply_queue.get(), timeout=wait_slice
+                queue.get(), timeout=wait_slice
             )
             done, r_text, r_urls = inspect_reply(kind, reply_msg)
             if done:
@@ -361,7 +426,7 @@ async def wait_for_converter_reply(
                         if done:
                             return r_text, r_urls, True
                 except Exception as poll_exc:
-                    logger.debug("Bot poll fallback error: %s", poll_exc)
+                    logger.debug("Bot poll fallback error (%s): %s", label, poll_exc)
 
     return last_text, last_urls, bool(last_text)
 
@@ -371,20 +436,25 @@ async def send_and_wait_bot(
     converter_entity,
     payload_text: str,
     timeout_seconds: float = 35.0,
+    bot_key: str = "diskwala",
+    bot_username: str = "",
 ) -> tuple[str, list[str], bool]:
-    drain_queue(converter_reply_queue)
+    label = bot_username or CONVERTER_BOT or bot_key
+    drain_queue(converter_reply_queues[bot_key])
     sent_msg = await client.send_message(
         converter_entity,
         payload_text,
         link_preview=False,
     )
     RUNTIME_STATS["postsSentToBot"] += 1
-    record_event(f"Sent to @{CONVERTER_BOT} (msg_id={sent_msg.id}): {payload_text[:80]}")
+    record_event(f"Sent to @{label} (msg_id={sent_msg.id}): {payload_text[:80]}")
     return await wait_for_converter_reply(
         sent_msg.id,
         timeout_seconds=timeout_seconds,
         client=client,
         converter_entity=converter_entity,
+        bot_key=bot_key,
+        bot_username=label,
     )
 
 
@@ -393,21 +463,28 @@ async def convert_via_bot(
     converter_entity,
     original_text: str,
     urls: list[str],
+    bot_key: str = "diskwala",
+    bot_username: str = "",
+    allow_full_text_fallback: bool = True,
 ) -> tuple[str, bool]:
+    label = bot_username or (TERABOX_CONVERTER_BOT if bot_key == "terabox" else CONVERTER_BOT)
     if not converter_entity:
-        record_event(f"Skipping conversion: CONVERTER_BOT (@{CONVERTER_BOT}) not resolved.")
+        record_event(f"Skipping conversion: @{label or bot_key} not resolved.")
         return original_text, False
     if not urls:
         return original_text, False
 
     async with converter_lock:
         try:
-            # Pass 1: Send clean normalized URLs directly (works with @DiskWalaBot,
-            # TeraBox, MDisk, and link shortener bots that choke on long captions).
             normalized_urls = [ensure_url_scheme(u) for u in urls]
             url_payload = "\n".join(normalized_urls)
             reply_text, reply_urls, ok = await send_and_wait_bot(
-                client, converter_entity, url_payload, timeout_seconds=35.0
+                client,
+                converter_entity,
+                url_payload,
+                timeout_seconds=35.0,
+                bot_key=bot_key,
+                bot_username=label,
             )
             if ok and reply_urls:
                 final_text = apply_converted_reply(
@@ -415,14 +492,21 @@ async def convert_via_bot(
                 )
                 return final_text, True
 
-            # Pass 2: If Pass 1 produced no URLs, retry by sending the full post text
-            # (some converter bots expect full caption formatting).
-            if original_text.strip() and original_text.strip() != url_payload.strip():
+            if (
+                allow_full_text_fallback
+                and original_text.strip()
+                and original_text.strip() != url_payload.strip()
+            ):
                 record_event(
-                    f"No URL from @{CONVERTER_BOT} on Pass 1; retrying with full post text..."
+                    f"No URL from @{label} on Pass 1; retrying with full post text..."
                 )
                 reply_text2, reply_urls2, ok2 = await send_and_wait_bot(
-                    client, converter_entity, original_text, timeout_seconds=30.0
+                    client,
+                    converter_entity,
+                    original_text,
+                    timeout_seconds=30.0,
+                    bot_key=bot_key,
+                    bot_username=label,
                 )
                 if ok2 and reply_urls2:
                     final_text2 = apply_converted_reply(
@@ -432,22 +516,22 @@ async def convert_via_bot(
                 if ok2 and reply_text2:
                     return reply_text2, True
 
-            if ok and reply_text:
+            if ok and reply_text and allow_full_text_fallback:
                 return reply_text, True
 
             RUNTIME_STATS["lastError"] = (
-                f"Converter @{CONVERTER_BOT} returned no converted URL."
+                f"Converter @{label} returned no converted URL."
             )
             record_event(
-                f"WARNING: @{CONVERTER_BOT} returned no converted URL; forwarding original post."
+                f"WARNING: @{label} returned no converted URL; forwarding original links."
             )
         except FloodWaitError as exc:
-            RUNTIME_STATS["lastError"] = f"FloodWait {exc.seconds}s on @{CONVERTER_BOT}"
-            record_event(f"FloodWait ({exc.seconds}s) while messaging @{CONVERTER_BOT}.")
+            RUNTIME_STATS["lastError"] = f"FloodWait {exc.seconds}s on @{label}"
+            record_event(f"FloodWait ({exc.seconds}s) while messaging @{label}.")
             await asyncio.sleep(min(exc.seconds, 30))
         except Exception as exc:
-            RUNTIME_STATS["lastError"] = f"Converter @{CONVERTER_BOT}: {exc}"
-            record_event(f"Converter @{CONVERTER_BOT} error: {exc}")
+            RUNTIME_STATS["lastError"] = f"Converter @{label}: {exc}"
+            record_event(f"Converter @{label} error: {exc}")
 
     return original_text, False
 
@@ -455,13 +539,24 @@ async def convert_via_bot(
 async def resolve_peer_safe(client: TelegramClient, peer: int | str, label: str):
     if peer is None:
         return None
-    attempts = [peer]
+    attempts: list[int | str] = []
+    for candidate in [peer]:
+        if candidate not in attempts:
+            attempts.append(candidate)
     if isinstance(peer, int):
         s = str(peer)
-        if s.startswith("-100") and s[4:].isdigit():
-            attempts.append(int(s[4:]))
+        extra: list[int] = []
+        if s.startswith("-100100") and len(s) >= 15 and s[7:].isdigit():
+            extra.extend([int(f"-100{s[7:]}"), int(s[7:])])
+        elif s.startswith("-100") and s[4:].isdigit():
+            extra.append(int(s[4:]))
+        elif s.startswith("100") and len(s) >= 11:
+            extra.extend([-peer, int(s[3:])])
         elif peer > 0:
-            attempts.append(int(f"-100{peer}"))
+            extra.append(int(f"-100{peer}"))
+        for c in extra:
+            if c not in attempts:
+                attempts.append(c)
 
     last_exc = None
     for candidate in attempts:
@@ -469,8 +564,22 @@ async def resolve_peer_safe(client: TelegramClient, peer: int | str, label: str)
             return await client.get_entity(candidate)
         except Exception as exc:
             last_exc = exc
+
     logger.warning("Could not resolve %s (%s): %s", label, peer, last_exc)
-    RUNTIME_STATS["lastError"] = f"Resolve {label} ({peer}): {last_exc}"
+    if label == "SOURCE_CHANNEL":
+        RUNTIME_STATS["lastError"] = (
+            "Make sure this Telegram account has joined the source channel"
+        )
+    elif label == "CONVERTER_BOT":
+        RUNTIME_STATS["lastError"] = (
+            f"Could not reach converter bot (@{CONVERTER_BOT}). "
+            "Open Telegram on your connected account and send /start once."
+        )
+    else:
+        RUNTIME_STATS["lastError"] = (
+            f"Could not access {label} ({peer}). "
+            "Make sure this Telegram account is an Admin with post permission."
+        )
     return None
 
 
@@ -552,7 +661,7 @@ async def main():
             raise RuntimeError("API_HASH env var is missing.")
         if not SESSION_STRING:
             raise RuntimeError("SESSION_STRING env var is missing. Generate it in TeleFlow Cloud.")
-        if SOURCE_PEER is None:
+        if SOURCE_PEER is None and SOURCE_PEER_2 is None:
             raise RuntimeError("SOURCE_CHANNEL env var is empty or invalid.")
 
         client = TelegramClient(StringSession(SESSION_STRING), api_id, API_HASH)
@@ -577,57 +686,123 @@ async def main():
     except Exception as exc:
         logger.warning("get_dialogs warning (continuing): %s", exc)
 
-    # Resolve source channel
-    source_entity = await resolve_peer_safe(client, SOURCE_PEER, "SOURCE_CHANNEL")
-    if source_entity is not None:
-        resolved_source_id = get_peer_id(source_entity)
-        RUNTIME_STATS["sourceResolvedId"] = resolved_source_id
-        RUNTIME_STATS["sourceTitle"] = getattr(source_entity, "title", None) or getattr(
-            source_entity, "username", str(resolved_source_id)
+    # Build source channel registry (supports Source 1 + optional Source 2)
+    sources: list[dict] = []
+    if SOURCE_PEER is not None:
+        sources.append(
+            {
+                "key": "source1",
+                "raw": RAW_SOURCE_CHANNEL,
+                "peer": SOURCE_PEER,
+                "entity": None,
+                "resolvedId": None,
+                "title": None,
+                "matchIds": peer_match_candidates(SOURCE_PEER),
+                "lastSeenMsgId": 0,
+            }
         )
-        source_match_ids = peer_match_candidates(resolved_source_id) | peer_match_candidates(
-            SOURCE_PEER
-        )
-        record_event(
-            f"Watching source channel: {RUNTIME_STATS['sourceTitle']} ({resolved_source_id})"
-        )
-    else:
-        source_match_ids = peer_match_candidates(SOURCE_PEER)
-        record_event(
-            f"WARNING: Could not resolve SOURCE_CHANNEL={RAW_SOURCE_CHANNEL}. "
-            "Make sure this Telegram account has joined the source channel."
+    if SOURCE_PEER_2 is not None and SOURCE_PEER_2 != SOURCE_PEER:
+        sources.append(
+            {
+                "key": "source2",
+                "raw": RAW_SOURCE_CHANNEL_2,
+                "peer": SOURCE_PEER_2,
+                "entity": None,
+                "resolvedId": None,
+                "title": None,
+                "matchIds": peer_match_candidates(SOURCE_PEER_2),
+                "lastSeenMsgId": 0,
+            }
         )
 
-    # Resolve converter bot and register dedicated NewMessage + MessageEdited hooks
-    converter_entity = None
-    if CONVERTER_BOT:
-        converter_entity = await resolve_peer_safe(client, CONVERTER_BOT, "CONVERTER_BOT")
-        if converter_entity is not None:
-            bot_peer_id = get_peer_id(converter_entity)
-            tracked_converter_ids.add(bot_peer_id)
-            tracked_converter_ids.add(getattr(converter_entity, "id", bot_peer_id))
-            RUNTIME_STATS["converterBotId"] = bot_peer_id
-            RUNTIME_STATS["converterResolved"] = True
-            record_event(f"Converter bot ready: @{CONVERTER_BOT} (id={bot_peer_id})")
+    def refresh_source_stats() -> None:
+        RUNTIME_STATS["sources"] = [
+            {
+                "key": s["key"],
+                "input": s["raw"],
+                "resolvedId": s["resolvedId"],
+                "title": s["title"],
+                "lastSeenMsgId": s["lastSeenMsgId"],
+            }
+            for s in sources
+        ]
+        if sources:
+            first = sources[0]
+            RUNTIME_STATS["sourceResolvedId"] = first["resolvedId"]
+            RUNTIME_STATS["sourceTitle"] = first["title"]
+
+    for s in sources:
+        entity = await resolve_peer_safe(client, s["peer"], "SOURCE_CHANNEL")
+        if entity is not None:
+            resolved_id = get_peer_id(entity)
+            s["entity"] = entity
+            s["resolvedId"] = resolved_id
+            s["title"] = getattr(entity, "title", None) or getattr(
+                entity, "username", str(resolved_id)
+            )
+            s["matchIds"] |= peer_match_candidates(resolved_id)
+            record_event(
+                f"Watching {s['key']}: {s['title']} ({resolved_id})"
+            )
         else:
             record_event(
-                f"WARNING: Could not resolve converter bot @{CONVERTER_BOT}. "
+                f"WARNING: Could not resolve {s['key']} ({s['raw']}). "
+                "Make sure this Telegram account has joined the source channel."
+            )
+    refresh_source_stats()
+
+    # Resolve DiskWala + optional TeraBox->DiskWala converter bots
+    bot_entities: dict[str, object | None] = {"diskwala": None, "terabox": None}
+    bot_usernames: dict[str, str] = {
+        "diskwala": CONVERTER_BOT,
+        "terabox": TERABOX_CONVERTER_BOT,
+    }
+
+    async def ensure_bot_resolved(bot_key: str):
+        if bot_entities[bot_key] is not None:
+            return bot_entities[bot_key]
+        uname = bot_usernames[bot_key]
+        if not uname:
+            return None
+        resolved = await resolve_peer_safe(client, uname, "CONVERTER_BOT")
+        if resolved is not None:
+            bot_entities[bot_key] = resolved
+            bot_peer_id = get_peer_id(resolved)
+            tracked_bot_ids[bot_key].add(bot_peer_id)
+            tracked_bot_ids[bot_key].add(getattr(resolved, "id", bot_peer_id))
+            if bot_key == "diskwala":
+                RUNTIME_STATS["converterBotId"] = bot_peer_id
+                RUNTIME_STATS["converterResolved"] = True
+            else:
+                RUNTIME_STATS["teraboxConverterBotId"] = bot_peer_id
+                RUNTIME_STATS["teraboxConverterResolved"] = True
+            record_event(f"Converter bot ({bot_key}) ready: @{uname} (id={bot_peer_id})")
+        return resolved
+
+    for bkey in ("diskwala", "terabox"):
+        uname = bot_usernames[bkey]
+        if not uname:
+            continue
+        resolved = await ensure_bot_resolved(bkey)
+        if resolved is None:
+            record_event(
+                f"WARNING: Could not resolve converter bot @{uname}. "
                 "Open Telegram and press /start on the bot once."
             )
 
     @client.on(events.NewMessage(incoming=True))
     async def on_converter_new_message(event):
-        if not tracked_converter_ids:
-            return
-        if event.chat_id in tracked_converter_ids or event.sender_id in tracked_converter_ids:
-            await converter_reply_queue.put(("new", event.message))
+        for bkey in ("diskwala", "terabox"):
+            ids = tracked_bot_ids[bkey]
+            if ids and (event.chat_id in ids or event.sender_id in ids):
+                await converter_reply_queues[bkey].put(("new", event.message))
 
     @client.on(events.MessageEdited(incoming=True))
     async def on_converter_edited_message(event):
-        if not tracked_converter_ids:
-            return
-        if event.chat_id in tracked_converter_ids or event.sender_id in tracked_converter_ids:
-            await converter_reply_queue.put(("edit", event.message))
+        for bkey in ("diskwala", "terabox"):
+            ids = tracked_bot_ids[bkey]
+            if ids and (event.chat_id in ids or event.sender_id in ids):
+                await converter_reply_queues[bkey].put(("edit", event.message))
 
     # Resolve active target channels
     resolved_targets: list[dict] = []
@@ -653,55 +828,87 @@ async def main():
     if not resolved_targets:
         record_event("WARNING: No active target channels in TARGET_CHANNELS_JSON.")
 
-    processed_msg_ids: set[int] = set()
-    processed_order: deque[int] = deque(maxlen=500)
-    last_seen_msg_id = 0
+    processed_keys: set[tuple[str, int]] = set()
+    processed_order: deque[tuple[str, int]] = deque(maxlen=1000)
 
-    def mark_processed(msg_id: int) -> bool:
-        if msg_id in processed_msg_ids:
+    def mark_processed(source_key: str, msg_id: int) -> bool:
+        key = (source_key, msg_id)
+        if key in processed_keys:
             return False
-        if len(processed_order) >= 500:
+        if len(processed_order) >= 1000:
             evicted = processed_order.popleft()
-            processed_msg_ids.discard(evicted)
-        processed_order.append(msg_id)
-        processed_msg_ids.add(msg_id)
+            processed_keys.discard(evicted)
+        processed_order.append(key)
+        processed_keys.add(key)
         return True
 
-    async def process_source_message(msg, chat_id: int | str | None, via: str = "push") -> None:
-        nonlocal converter_entity, last_seen_msg_id
+    async def process_source_message(
+        src: dict, msg, chat_id: int | str | None, via: str = "push"
+    ) -> None:
         msg_id = getattr(msg, "id", 0)
-        if not msg_id or not mark_processed(msg_id):
+        if not msg_id or not mark_processed(src["key"], msg_id):
             return
-        if msg_id > last_seen_msg_id:
-            last_seen_msg_id = msg_id
-            RUNTIME_STATS["sourceLatestMsgId"] = last_seen_msg_id
+        if msg_id > src["lastSeenMsgId"]:
+            src["lastSeenMsgId"] = msg_id
+            if src["key"] == "source1":
+                RUNTIME_STATS["sourceLatestMsgId"] = msg_id
+            refresh_source_stats()
 
         RUNTIME_STATS["postsSeen"] += 1
         RUNTIME_STATS["lastPostAt"] = utc_now_iso()
 
         original_text, urls = extract_text_and_urls(msg)
         record_event(
-            f"Source post msg_id={msg_id} via={via} (chat={chat_id}, urls={len(urls)}, media={is_sendable_media(msg)})"
+            f"{src['key']} msg_id={msg_id} via={via} (chat={chat_id}, urls={len(urls)}, media={is_sendable_media(msg)})"
         )
 
-        # Retry resolving converter bot lazily if it failed at startup
-        if converter_entity is None and CONVERTER_BOT:
-            resolved_bot = await resolve_peer_safe(client, CONVERTER_BOT, "CONVERTER_BOT")
-            if resolved_bot is not None:
-                converter_entity = resolved_bot
-                bot_peer_id = get_peer_id(converter_entity)
-                tracked_converter_ids.add(bot_peer_id)
-                tracked_converter_ids.add(getattr(converter_entity, "id", bot_peer_id))
-                RUNTIME_STATS["converterBotId"] = bot_peer_id
-                RUNTIME_STATS["converterResolved"] = True
-                record_event(f"Lazily resolved converter bot @{CONVERTER_BOT} (id={bot_peer_id})")
+        # Lazily resolve configured converter bots if startup resolution missed them
+        diskwala_entity = await ensure_bot_resolved("diskwala")
+        terabox_entity = await ensure_bot_resolved("terabox")
 
-        converted_text, was_converted = await convert_via_bot(
-            client, converter_entity, original_text, urls
+        diskwala_urls, terabox_urls = split_urls_by_bot(
+            urls,
+            has_diskwala_bot=bool(bot_usernames["diskwala"]),
+            has_terabox_bot=bool(bot_usernames["terabox"]),
         )
+        mixed_bots = bool(diskwala_urls and terabox_urls)
+        converted_text = original_text
+        was_converted = False
+
+        if terabox_urls and terabox_entity is not None:
+            converted_text, ok_tb = await convert_via_bot(
+                client,
+                terabox_entity,
+                converted_text,
+                terabox_urls,
+                bot_key="terabox",
+                bot_username=bot_usernames["terabox"],
+                allow_full_text_fallback=not mixed_bots,
+            )
+            if ok_tb:
+                was_converted = True
+                record_event(
+                    f"Converted {len(terabox_urls)} TeraBox link(s) via @{bot_usernames['terabox']}"
+                )
+
+        if diskwala_urls and diskwala_entity is not None:
+            converted_text, ok_dw = await convert_via_bot(
+                client,
+                diskwala_entity,
+                converted_text,
+                diskwala_urls,
+                bot_key="diskwala",
+                bot_username=bot_usernames["diskwala"],
+                allow_full_text_fallback=not mixed_bots,
+            )
+            if ok_dw:
+                was_converted = True
+                record_event(
+                    f"Converted {len(diskwala_urls)} DiskWala/other link(s) via @{bot_usernames['diskwala']}"
+                )
+
         if was_converted:
             RUNTIME_STATS["postsConverted"] += 1
-            record_event(f"Converted post msg_id={msg_id} via @{CONVERTER_BOT}")
 
         sent_any = False
         for target in resolved_targets:
@@ -721,7 +928,7 @@ async def main():
             if ok:
                 sent_any = True
                 RUNTIME_STATS["postsForwarded"] += 1
-                record_event(f"Forwarded msg_id={msg_id} -> {dest_label}")
+                record_event(f"Forwarded {src['key']} msg_id={msg_id} -> {dest_label}")
 
         if sent_any:
             RUNTIME_STATS["lastForwardedAt"] = utc_now_iso()
@@ -729,71 +936,85 @@ async def main():
     @client.on(events.NewMessage())
     async def on_source_post(event):
         chat_id = event.chat_id
-        # Never loop on our own bot messages or target channels
-        if chat_id in tracked_converter_ids:
+        # Never loop on our own bot messages
+        if chat_id in all_tracked_converter_ids():
             return
-        if chat_id not in source_match_ids:
-            if isinstance(SOURCE_PEER, str):
-                chat = await event.get_chat()
-                uname = (getattr(chat, "username", "") or "").lower()
-                if uname != SOURCE_PEER.lower():
-                    return
-            else:
-                return
+        matched_src = None
+        for src in sources:
+            if chat_id in src["matchIds"]:
+                matched_src = src
+                break
+        if matched_src is None:
+            for src in sources:
+                if isinstance(src["peer"], str):
+                    chat = await event.get_chat()
+                    uname = (getattr(chat, "username", "") or "").lower()
+                    if uname == src["peer"].lower():
+                        matched_src = src
+                        break
+        if matched_src is None:
+            return
         # Guard against accidentally setting source == target
         if chat_id in target_match_ids and event.out:
             return
-        await process_source_message(event.message, chat_id, via="push")
+        await process_source_message(matched_src, event.message, chat_id, via="push")
 
-    async def poll_source_channel() -> None:
-        nonlocal source_entity, last_seen_msg_id
-        # Initialize cursor at the latest existing post so we don't replay old history
-        if source_entity is not None:
-            try:
-                latest = await client.get_messages(source_entity, limit=1)
-                if latest:
-                    last_seen_msg_id = latest[0].id
-                    RUNTIME_STATS["sourceLatestMsgId"] = last_seen_msg_id
-                    record_event(
-                        f"Polling cursor set at msg_id={last_seen_msg_id} (10s fallback active)."
-                    )
-            except Exception as exc:
-                logger.warning("Initial source poll failed: %s", exc)
+    async def poll_source_channels() -> None:
+        # Initialize cursors at the latest existing post so we don't replay history
+        for src in sources:
+            if src["entity"] is not None:
+                try:
+                    latest = await client.get_messages(src["entity"], limit=1)
+                    if latest:
+                        src["lastSeenMsgId"] = latest[0].id
+                        if src["key"] == "source1":
+                            RUNTIME_STATS["sourceLatestMsgId"] = latest[0].id
+                        record_event(
+                            f"Polling cursor for {src['key']} set at msg_id={src['lastSeenMsgId']}."
+                        )
+                except Exception as exc:
+                    logger.warning("Initial poll failed for %s: %s", src["key"], exc)
+        refresh_source_stats()
 
         while True:
             await asyncio.sleep(10)
             RUNTIME_STATS["lastPollAt"] = utc_now_iso()
-            if source_entity is None:
-                source_entity = await resolve_peer_safe(client, SOURCE_PEER, "SOURCE_CHANNEL")
-                if source_entity is None:
-                    continue
-                resolved_source_id = get_peer_id(source_entity)
-                RUNTIME_STATS["sourceResolvedId"] = resolved_source_id
-                RUNTIME_STATS["sourceTitle"] = getattr(source_entity, "title", None) or str(
-                    resolved_source_id
-                )
-                source_match_ids.update(peer_match_candidates(resolved_source_id))
-            try:
-                if last_seen_msg_id == 0:
-                    latest = await client.get_messages(source_entity, limit=1)
-                    if latest:
-                        last_seen_msg_id = latest[0].id
-                        RUNTIME_STATS["sourceLatestMsgId"] = last_seen_msg_id
-                    continue
-                new_msgs = await client.get_messages(
-                    source_entity, min_id=last_seen_msg_id, limit=20
-                )
-                for msg in sorted(new_msgs, key=lambda m: getattr(m, "id", 0)):
-                    if getattr(msg, "id", 0) > last_seen_msg_id:
-                        await process_source_message(
-                            msg, RUNTIME_STATS.get("sourceResolvedId") or SOURCE_PEER, via="poll"
-                        )
-            except Exception as exc:
-                logger.warning("Source polling error: %s", exc)
+            for src in sources:
+                if src["entity"] is None:
+                    ent = await resolve_peer_safe(client, src["peer"], "SOURCE_CHANNEL")
+                    if ent is None:
+                        continue
+                    resolved_id = get_peer_id(ent)
+                    src["entity"] = ent
+                    src["resolvedId"] = resolved_id
+                    src["title"] = getattr(ent, "title", None) or str(resolved_id)
+                    src["matchIds"] |= peer_match_candidates(resolved_id)
+                    refresh_source_stats()
+                try:
+                    if src["lastSeenMsgId"] == 0:
+                        latest = await client.get_messages(src["entity"], limit=1)
+                        if latest:
+                            src["lastSeenMsgId"] = latest[0].id
+                            if src["key"] == "source1":
+                                RUNTIME_STATS["sourceLatestMsgId"] = latest[0].id
+                            refresh_source_stats()
+                        continue
+                    new_msgs = await client.get_messages(
+                        src["entity"], min_id=src["lastSeenMsgId"], limit=20
+                    )
+                    for msg in sorted(new_msgs, key=lambda m: getattr(m, "id", 0)):
+                        if getattr(msg, "id", 0) > src["lastSeenMsgId"]:
+                            await process_source_message(
+                                src, msg, src["resolvedId"] or src["peer"], via="poll"
+                            )
+                except Exception as exc:
+                    logger.warning("Source polling error (%s): %s", src["key"], exc)
 
     RUNTIME_STATS["status"] = "running"
-    record_event("Listening for new channel posts (push + 10s poll fallback)...")
-    poll_task = asyncio.create_task(poll_source_channel())
+    record_event(
+        f"Listening on {len(sources)} source channel(s) (push + 10s poll fallback)..."
+    )
+    poll_task = asyncio.create_task(poll_source_channels())
     try:
         await client.run_until_disconnected()
     finally:
