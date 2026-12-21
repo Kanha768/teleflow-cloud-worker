@@ -227,6 +227,8 @@ RUNTIME_STATS: dict = {
     "sourceChannelInput": RAW_SOURCE_CHANNEL,
     "sourceResolvedId": None,
     "sourceTitle": None,
+    "sourceLatestMsgId": None,
+    "lastPollAt": None,
     "converterBot": f"@{CONVERTER_BOT}" if CONVERTER_BOT else None,
     "converterBotId": None,
     "converterResolved": False,
@@ -297,32 +299,23 @@ def drain_queue(q: asyncio.Queue) -> None:
 async def wait_for_converter_reply(
     min_msg_id: int,
     timeout_seconds: float = 35.0,
+    client: TelegramClient | None = None,
+    converter_entity=None,
 ) -> tuple[str, list[str], bool]:
-    """Wait on the bot reply queue for a non-transient reply containing URLs or text."""
+    """Wait on the bot reply queue (with direct get_messages polling fallback)."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout_seconds
     tracked_transient_ids: set[int] = set()
     last_text = ""
     last_urls: list[str] = []
 
-    while True:
-        remaining = deadline - loop.time()
-        if remaining <= 0:
-            break
-        try:
-            kind, reply_msg = await asyncio.wait_for(
-                converter_reply_queue.get(), timeout=remaining
-            )
-        except asyncio.TimeoutError:
-            break
-
+    def inspect_reply(kind: str, reply_msg) -> tuple[bool, str, list[str]]:
+        nonlocal last_text, last_urls, deadline
         msg_id = getattr(reply_msg, "id", 0)
-        # Accept new messages sent AFTER our outgoing prompt, or edits to a
-        # transient status message the bot already sent after our prompt.
         if kind == "new" and msg_id <= min_msg_id:
-            continue
+            return False, "", []
         if kind == "edit" and msg_id <= min_msg_id and msg_id not in tracked_transient_ids:
-            continue
+            return False, "", []
 
         reply_text, reply_urls = extract_text_and_urls(reply_msg)
         RUNTIME_STATS["lastBotReplyAt"] = utc_now_iso()
@@ -333,15 +326,42 @@ async def wait_for_converter_reply(
             record_event(
                 f"Bot @{CONVERTER_BOT} status ({kind}): {(reply_text or '<empty>')[:80]}"
             )
-            continue
+            return False, "", []
 
         last_text = reply_text
         last_urls = reply_urls
         if reply_urls:
-            return reply_text, reply_urls, True
+            return True, reply_text, reply_urls
 
-        # Wait briefly in case the bot follows a text header with a link message
         deadline = min(deadline, loop.time() + 4.0)
+        return False, "", []
+
+    while True:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            break
+        wait_slice = min(remaining, 3.0) if (client and converter_entity) else remaining
+        try:
+            kind, reply_msg = await asyncio.wait_for(
+                converter_reply_queue.get(), timeout=wait_slice
+            )
+            done, r_text, r_urls = inspect_reply(kind, reply_msg)
+            if done:
+                return r_text, r_urls, True
+        except asyncio.TimeoutError:
+            if client and converter_entity:
+                try:
+                    polled = await client.get_messages(
+                        converter_entity, min_id=min_msg_id, limit=5
+                    )
+                    for reply_msg in sorted(polled, key=lambda m: getattr(m, "id", 0)):
+                        if getattr(reply_msg, "out", False):
+                            continue
+                        done, r_text, r_urls = inspect_reply("poll", reply_msg)
+                        if done:
+                            return r_text, r_urls, True
+                except Exception as poll_exc:
+                    logger.debug("Bot poll fallback error: %s", poll_exc)
 
     return last_text, last_urls, bool(last_text)
 
@@ -360,7 +380,12 @@ async def send_and_wait_bot(
     )
     RUNTIME_STATS["postsSentToBot"] += 1
     record_event(f"Sent to @{CONVERTER_BOT} (msg_id={sent_msg.id}): {payload_text[:80]}")
-    return await wait_for_converter_reply(sent_msg.id, timeout_seconds=timeout_seconds)
+    return await wait_for_converter_reply(
+        sent_msg.id,
+        timeout_seconds=timeout_seconds,
+        client=client,
+        converter_entity=converter_entity,
+    )
 
 
 async def convert_via_bot(
@@ -628,34 +653,35 @@ async def main():
     if not resolved_targets:
         record_event("WARNING: No active target channels in TARGET_CHANNELS_JSON.")
 
-    RUNTIME_STATS["status"] = "running"
+    processed_msg_ids: set[int] = set()
+    processed_order: deque[int] = deque(maxlen=500)
+    last_seen_msg_id = 0
 
-    @client.on(events.NewMessage())
-    async def on_source_post(event):
-        nonlocal converter_entity
-        chat_id = event.chat_id
-        # Never loop on our own bot messages or target channels
-        if chat_id in tracked_converter_ids:
-            return
-        if chat_id not in source_match_ids:
-            if isinstance(SOURCE_PEER, str):
-                chat = await event.get_chat()
-                uname = (getattr(chat, "username", "") or "").lower()
-                if uname != SOURCE_PEER.lower():
-                    return
-            else:
-                return
-        # Guard against accidentally setting source == target
-        if chat_id in target_match_ids and event.out:
-            return
+    def mark_processed(msg_id: int) -> bool:
+        if msg_id in processed_msg_ids:
+            return False
+        if len(processed_order) >= 500:
+            evicted = processed_order.popleft()
+            processed_msg_ids.discard(evicted)
+        processed_order.append(msg_id)
+        processed_msg_ids.add(msg_id)
+        return True
 
-        msg = event.message
+    async def process_source_message(msg, chat_id: int | str | None, via: str = "push") -> None:
+        nonlocal converter_entity, last_seen_msg_id
+        msg_id = getattr(msg, "id", 0)
+        if not msg_id or not mark_processed(msg_id):
+            return
+        if msg_id > last_seen_msg_id:
+            last_seen_msg_id = msg_id
+            RUNTIME_STATS["sourceLatestMsgId"] = last_seen_msg_id
+
         RUNTIME_STATS["postsSeen"] += 1
         RUNTIME_STATS["lastPostAt"] = utc_now_iso()
 
         original_text, urls = extract_text_and_urls(msg)
         record_event(
-            f"Source post msg_id={msg.id} (chat={chat_id}, urls={len(urls)}, media={is_sendable_media(msg)})"
+            f"Source post msg_id={msg_id} via={via} (chat={chat_id}, urls={len(urls)}, media={is_sendable_media(msg)})"
         )
 
         # Retry resolving converter bot lazily if it failed at startup
@@ -675,7 +701,7 @@ async def main():
         )
         if was_converted:
             RUNTIME_STATS["postsConverted"] += 1
-            record_event(f"Converted post msg_id={msg.id} via @{CONVERTER_BOT}")
+            record_event(f"Converted post msg_id={msg_id} via @{CONVERTER_BOT}")
 
         sent_any = False
         for target in resolved_targets:
@@ -695,13 +721,83 @@ async def main():
             if ok:
                 sent_any = True
                 RUNTIME_STATS["postsForwarded"] += 1
-                record_event(f"Forwarded msg_id={msg.id} -> {dest_label}")
+                record_event(f"Forwarded msg_id={msg_id} -> {dest_label}")
 
         if sent_any:
             RUNTIME_STATS["lastForwardedAt"] = utc_now_iso()
 
-    record_event("Listening for new channel posts...")
-    await client.run_until_disconnected()
+    @client.on(events.NewMessage())
+    async def on_source_post(event):
+        chat_id = event.chat_id
+        # Never loop on our own bot messages or target channels
+        if chat_id in tracked_converter_ids:
+            return
+        if chat_id not in source_match_ids:
+            if isinstance(SOURCE_PEER, str):
+                chat = await event.get_chat()
+                uname = (getattr(chat, "username", "") or "").lower()
+                if uname != SOURCE_PEER.lower():
+                    return
+            else:
+                return
+        # Guard against accidentally setting source == target
+        if chat_id in target_match_ids and event.out:
+            return
+        await process_source_message(event.message, chat_id, via="push")
+
+    async def poll_source_channel() -> None:
+        nonlocal source_entity, last_seen_msg_id
+        # Initialize cursor at the latest existing post so we don't replay old history
+        if source_entity is not None:
+            try:
+                latest = await client.get_messages(source_entity, limit=1)
+                if latest:
+                    last_seen_msg_id = latest[0].id
+                    RUNTIME_STATS["sourceLatestMsgId"] = last_seen_msg_id
+                    record_event(
+                        f"Polling cursor set at msg_id={last_seen_msg_id} (10s fallback active)."
+                    )
+            except Exception as exc:
+                logger.warning("Initial source poll failed: %s", exc)
+
+        while True:
+            await asyncio.sleep(10)
+            RUNTIME_STATS["lastPollAt"] = utc_now_iso()
+            if source_entity is None:
+                source_entity = await resolve_peer_safe(client, SOURCE_PEER, "SOURCE_CHANNEL")
+                if source_entity is None:
+                    continue
+                resolved_source_id = get_peer_id(source_entity)
+                RUNTIME_STATS["sourceResolvedId"] = resolved_source_id
+                RUNTIME_STATS["sourceTitle"] = getattr(source_entity, "title", None) or str(
+                    resolved_source_id
+                )
+                source_match_ids.update(peer_match_candidates(resolved_source_id))
+            try:
+                if last_seen_msg_id == 0:
+                    latest = await client.get_messages(source_entity, limit=1)
+                    if latest:
+                        last_seen_msg_id = latest[0].id
+                        RUNTIME_STATS["sourceLatestMsgId"] = last_seen_msg_id
+                    continue
+                new_msgs = await client.get_messages(
+                    source_entity, min_id=last_seen_msg_id, limit=20
+                )
+                for msg in sorted(new_msgs, key=lambda m: getattr(m, "id", 0)):
+                    if getattr(msg, "id", 0) > last_seen_msg_id:
+                        await process_source_message(
+                            msg, RUNTIME_STATS.get("sourceResolvedId") or SOURCE_PEER, via="poll"
+                        )
+            except Exception as exc:
+                logger.warning("Source polling error: %s", exc)
+
+    RUNTIME_STATS["status"] = "running"
+    record_event("Listening for new channel posts (push + 10s poll fallback)...")
+    poll_task = asyncio.create_task(poll_source_channel())
+    try:
+        await client.run_until_disconnected()
+    finally:
+        poll_task.cancel()
 
 
 if __name__ == "__main__":
