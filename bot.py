@@ -587,33 +587,34 @@ async def send_to_target(
     client: TelegramClient,
     dest_entity,
     dest_label: str,
-    original_msg,
+    downloaded_path: str | None,
     final_text: str,
 ) -> bool:
-    has_media = is_sendable_media(original_msg)
+    has_file = bool(downloaded_path and os.path.exists(downloaded_path))
     try:
-        if has_media:
+        if has_file:
             if len(final_text) <= 1024:
                 await client.send_file(
                     dest_entity,
-                    file=original_msg.media,
+                    file=downloaded_path,
                     caption=final_text,
-                    formatting_entities=None,
                 )
             else:
                 await client.send_file(
                     dest_entity,
-                    file=original_msg.media,
+                    file=downloaded_path,
                     caption="",
                 )
                 await client.send_message(dest_entity, final_text, link_preview=True)
         elif final_text:
             await client.send_message(dest_entity, final_text, link_preview=True)
         else:
-            await client.forward_messages(dest_entity, original_msg)
+            record_event(f"Skipping empty post -> {dest_label} (no media or text)")
+            return False
         return True
     except MediaCaptionTooLongError:
-        await client.send_file(dest_entity, file=original_msg.media, caption="")
+        if has_file:
+            await client.send_file(dest_entity, file=downloaded_path, caption="")
         if final_text:
             await client.send_message(dest_entity, final_text, link_preview=True)
         return True
@@ -621,23 +622,23 @@ async def send_to_target(
         logger.warning("FloodWait %ss sending to %s; waiting...", exc.seconds, dest_label)
         await asyncio.sleep(min(exc.seconds, 30))
         try:
-            if has_media:
+            if has_file:
                 await client.send_file(
                     dest_entity,
-                    file=original_msg.media,
+                    file=downloaded_path,
                     caption=final_text[:1024],
                 )
             elif final_text:
                 await client.send_message(dest_entity, final_text, link_preview=True)
             else:
-                await client.forward_messages(dest_entity, original_msg)
+                return False
             return True
         except Exception as retry_exc:
             RUNTIME_STATS["lastError"] = f"Retry failed -> {dest_label}: {retry_exc}"
             record_event(f"Retry failed -> {dest_label}: {retry_exc}")
             return False
     except Exception as exc:
-        RUNTIME_STATS["lastError"] = f"Forward -> {dest_label}: {exc}"
+        RUNTIME_STATS["lastError"] = f"Send -> {dest_label}: {exc}"
         record_event(f"Failed routing -> {dest_label}: {exc}")
         return False
 
@@ -910,25 +911,63 @@ async def main():
         if was_converted:
             RUNTIME_STATS["postsConverted"] += 1
 
+        downloaded_path: str | None = None
         sent_any = False
-        for target in resolved_targets:
-            dest_entity = target["entity"]
-            if dest_entity is None:
-                dest_entity = await resolve_peer_safe(
-                    client, target["peer"], f"target:{target['name']}"
+        try:
+            if is_sendable_media(msg):
+                try:
+                    downloaded_path = await client.download_media(msg)
+                    if downloaded_path:
+                        record_event(
+                            f"Downloaded media for {src['key']} msg_id={msg_id}: {os.path.basename(downloaded_path)}"
+                        )
+                    else:
+                        record_event(
+                            f"WARNING: Media download returned empty for {src['key']} msg_id={msg_id}; sending text only if present."
+                        )
+                except Exception as dl_exc:
+                    RUNTIME_STATS["lastError"] = f"Media download failed: {dl_exc}"
+                    record_event(
+                        f"WARNING: Could not download media for {src['key']} msg_id={msg_id}: {dl_exc}"
+                    )
+
+            send_index = 0
+            for target in resolved_targets:
+                dest_entity = target["entity"]
+                if dest_entity is None:
+                    dest_entity = await resolve_peer_safe(
+                        client, target["peer"], f"target:{target['name']}"
+                    )
+                    target["entity"] = dest_entity
+                    if dest_entity is not None:
+                        target_match_ids |= peer_match_candidates(get_peer_id(dest_entity))
+                dest_label = f"{target['name']} ({target['rawId']})"
+                if dest_entity is None:
+                    record_event(f"Skipping unresolved target {dest_label}")
+                    continue
+
+                if send_index > 0:
+                    await asyncio.sleep(2)
+                send_index += 1
+
+                ok = await send_to_target(
+                    client, dest_entity, dest_label, downloaded_path, converted_text
                 )
-                target["entity"] = dest_entity
-                if dest_entity is not None:
-                    target_match_ids |= peer_match_candidates(get_peer_id(dest_entity))
-            dest_label = f"{target['name']} ({target['rawId']})"
-            if dest_entity is None:
-                record_event(f"Skipping unresolved target {dest_label}")
-                continue
-            ok = await send_to_target(client, dest_entity, dest_label, msg, converted_text)
-            if ok:
-                sent_any = True
-                RUNTIME_STATS["postsForwarded"] += 1
-                record_event(f"Forwarded {src['key']} msg_id={msg_id} -> {dest_label}")
+                if ok:
+                    sent_any = True
+                    RUNTIME_STATS["postsForwarded"] += 1
+                    record_event(f"Sent {src['key']} msg_id={msg_id} -> {dest_label}")
+        finally:
+            if downloaded_path and os.path.exists(downloaded_path):
+                try:
+                    os.remove(downloaded_path)
+                    record_event(
+                        f"Cleaned up temp file: {os.path.basename(downloaded_path)}"
+                    )
+                except OSError as rm_exc:
+                    logger.warning(
+                        "Failed deleting temp file %s: %s", downloaded_path, rm_exc
+                    )
 
         if sent_any:
             RUNTIME_STATS["lastForwardedAt"] = utc_now_iso()
