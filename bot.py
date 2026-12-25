@@ -4,8 +4,12 @@ import logging
 import os
 import re
 import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections import deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 
@@ -39,6 +43,13 @@ RAW_SOURCE_CHANNEL_2 = os.environ.get("SOURCE_CHANNEL_2", "").strip()
 RAW_CONVERTER_BOT = os.environ.get("CONVERTER_BOT", "").strip()
 RAW_TERABOX_CONVERTER_BOT = os.environ.get("TERABOX_CONVERTER_BOT", "").strip()
 RAW_TARGETS = os.environ.get("TARGET_CHANNELS_JSON", "[]").strip()
+USER_UID = os.environ.get("USER_UID", "").strip()
+FIREBASE_PROJECT_ID = os.environ.get("FIREBASE_PROJECT_ID", "").strip()
+FIRESTORE_DATABASE_ID = os.environ.get("FIRESTORE_DATABASE_ID", "").strip()
+SUBSCRIPTION_CHECK_INTERVAL_SECONDS = 12 * 60 * 60
+SUBSCRIPTION_CHECK_TZ_OFFSET_MINUTES = int(
+    os.environ.get("SUBSCRIPTION_CHECK_TZ_OFFSET_MINUTES", "330") or "330"
+)
 PORT = int(os.environ.get("PORT", "10000") or "10000")
 
 # Matches full http(s) URLs, t.me links, and bare domain/path links
@@ -260,16 +271,114 @@ def split_urls_by_bot(
     return diskwala_urls, terabox_urls
 
 
+def get_next_12h_check_dt(
+    now_utc: datetime | None = None, tz_offset_minutes: int = SUBSCRIPTION_CHECK_TZ_OFFSET_MINUTES
+) -> datetime:
+    """Return the next UTC datetime matching 12:00 AM or 12:00 PM in the target timezone."""
+    tz = timezone(timedelta(minutes=tz_offset_minutes))
+    current_utc = now_utc or datetime.now(timezone.utc)
+    local_now = current_utc.astimezone(tz)
+    midnight_today = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+    noon_today = local_now.replace(hour=12, minute=0, second=0, microsecond=0)
+    midnight_tomorrow = midnight_today + timedelta(days=1)
+
+    for candidate in (noon_today, midnight_tomorrow):
+        if candidate > local_now:
+            return candidate.astimezone(timezone.utc)
+    return midnight_tomorrow.astimezone(timezone.utc)
+
+
+def build_subscription_status_url() -> str | None:
+    if not (USER_UID and FIREBASE_PROJECT_ID and FIRESTORE_DATABASE_ID):
+        return None
+    proj = urllib.parse.quote(FIREBASE_PROJECT_ID, safe="")
+    db_id = urllib.parse.quote(FIRESTORE_DATABASE_ID, safe="")
+    uid = urllib.parse.quote(USER_UID, safe="")
+    return (
+        f"https://firestore.googleapis.com/v1/projects/{proj}"
+        f"/databases/{db_id}/documents/subscription_status/{uid}"
+    )
+
+
+def parse_firestore_status_payload(
+    payload: dict, now_ms: int | None = None
+) -> dict:
+    """Parse a Firestore REST document from /subscription_status/{USER_UID}."""
+    fields = payload.get("fields") or {}
+    raw_status = (fields.get("planStatus") or {}).get("stringValue", "")
+    plan_status = str(raw_status).strip().lower() or "unknown"
+
+    expiry_field = fields.get("expiryTimestamp") or {}
+    expiry_ms: int | None = None
+    if "integerValue" in expiry_field:
+        try:
+            expiry_ms = int(expiry_field["integerValue"])
+        except (TypeError, ValueError):
+            expiry_ms = None
+    elif "doubleValue" in expiry_field:
+        try:
+            expiry_ms = int(float(expiry_field["doubleValue"]))
+        except (TypeError, ValueError):
+            expiry_ms = None
+
+    current_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    expired = plan_status == "expired" or (
+        expiry_ms is not None and current_ms >= expiry_ms
+    )
+    return {
+        "planStatus": plan_status,
+        "expiryTimestamp": expiry_ms,
+        "expired": expired,
+    }
+
+
+def fetch_subscription_status_sync() -> tuple[str, dict | None, str | None]:
+    url = build_subscription_status_url()
+    if not url:
+        return "unconfigured", None, None
+    req = urllib.request.Request(
+        url,
+        headers={"Accept": "application/json", "User-Agent": "TeleFlowWorker/1.0"},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            raw_body = resp.read().decode("utf-8")
+        payload = json.loads(raw_body)
+        return "ok", parse_firestore_status_payload(payload), None
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return (
+                "missing",
+                None,
+                "subscription_status doc missing; tap Update & Start Worker in TeleFlow Cloud.",
+            )
+        return "error", None, f"HTTP {exc.code} reading subscription_status"
+    except Exception as exc:
+        return "error", None, str(exc)
+
+
 CONVERTER_BOT = normalize_bot_username(RAW_CONVERTER_BOT)
 TERABOX_CONVERTER_BOT = normalize_bot_username(RAW_TERABOX_CONVERTER_BOT)
 SOURCE_PEER = normalize_peer_value(RAW_SOURCE_CHANNEL)
 SOURCE_PEER_2 = normalize_peer_value(RAW_SOURCE_CHANNEL_2)
 ACTIVE_TARGETS = load_active_targets(RAW_TARGETS)
 
+SUBSCRIPTION_STATE: dict = {
+    "enabled": bool(USER_UID and FIREBASE_PROJECT_ID and FIRESTORE_DATABASE_ID),
+    "expired": False,
+}
+
 RUNTIME_STATS: dict = {
     "status": "starting",
     "startedAt": utc_now_iso(),
     "connectedAs": None,
+    "subscriptionCheckEnabled": SUBSCRIPTION_STATE["enabled"],
+    "subscriptionStatus": "unconfigured" if not SUBSCRIPTION_STATE["enabled"] else "pending",
+    "subscriptionExpiresAt": None,
+    "subscriptionCheckedAt": None,
+    "nextSubscriptionCheckAt": None,
+    "subscriptionExpired": False,
     "sourceChannelInput": RAW_SOURCE_CHANNEL,
     "sourceChannel2Input": RAW_SOURCE_CHANNEL_2,
     "sourceResolvedId": None,
@@ -858,6 +967,12 @@ async def main():
         RUNTIME_STATS["postsSeen"] += 1
         RUNTIME_STATS["lastPostAt"] = utc_now_iso()
 
+        if SUBSCRIPTION_STATE["expired"]:
+            record_event(
+                f"Subscription expired — skipped {src['key']} msg_id={msg_id}."
+            )
+            return
+
         original_text, urls = extract_text_and_urls(msg)
         record_event(
             f"{src['key']} msg_id={msg_id} via={via} (chat={chat_id}, urls={len(urls)}, media={is_sendable_media(msg)})"
@@ -1049,15 +1164,81 @@ async def main():
                 except Exception as exc:
                     logger.warning("Source polling error (%s): %s", src["key"], exc)
 
-    RUNTIME_STATS["status"] = "running"
+    async def refresh_subscription_status(initial: bool = False) -> None:
+        if not SUBSCRIPTION_STATE["enabled"]:
+            if initial:
+                record_event(
+                    "Subscription check disabled (USER_UID / FIREBASE_PROJECT_ID / FIRESTORE_DATABASE_ID not set)."
+                )
+            return
+
+        outcome, data, err = await asyncio.to_thread(fetch_subscription_status_sync)
+        RUNTIME_STATS["subscriptionCheckedAt"] = utc_now_iso()
+
+        if outcome == "ok" and data is not None:
+            was_expired = SUBSCRIPTION_STATE["expired"]
+            is_expired = bool(data["expired"])
+            SUBSCRIPTION_STATE["expired"] = is_expired
+            RUNTIME_STATS["subscriptionStatus"] = data["planStatus"]
+            RUNTIME_STATS["subscriptionExpired"] = is_expired
+            expiry_ms = data["expiryTimestamp"]
+            RUNTIME_STATS["subscriptionExpiresAt"] = (
+                datetime.fromtimestamp(expiry_ms / 1000, tz=timezone.utc).isoformat()
+                if expiry_ms is not None
+                else None
+            )
+            if is_expired:
+                RUNTIME_STATS["status"] = "expired"
+                if initial or not was_expired:
+                    record_event(
+                        f"Subscription expired (planStatus={data['planStatus']}). Forwarding paused until renewed."
+                    )
+            else:
+                if not initial and was_expired:
+                    RUNTIME_STATS["status"] = "running"
+                    record_event(
+                        f"Subscription active again (planStatus={data['planStatus']}). Resuming forwarding."
+                    )
+                elif initial:
+                    record_event(
+                        f"Subscription verified (planStatus={data['planStatus']})."
+                    )
+        elif outcome == "missing":
+            RUNTIME_STATS["subscriptionStatus"] = "missing"
+            if initial:
+                record_event(f"WARNING: {err}")
+        elif outcome == "error":
+            if initial:
+                record_event(f"WARNING: Subscription check error: {err}")
+            else:
+                logger.warning("Subscription check failed (keeping previous state): %s", err)
+
+    async def monitor_subscription_status() -> None:
+        while True:
+            next_check_utc = get_next_12h_check_dt()
+            RUNTIME_STATS["nextSubscriptionCheckAt"] = next_check_utc.isoformat()
+            delay = max(
+                1.0,
+                (next_check_utc - datetime.now(timezone.utc)).total_seconds(),
+            )
+            await asyncio.sleep(delay)
+            await refresh_subscription_status(initial=False)
+
+    await refresh_subscription_status(initial=True)
+    if SUBSCRIPTION_STATE["enabled"]:
+        RUNTIME_STATS["nextSubscriptionCheckAt"] = get_next_12h_check_dt().isoformat()
+    if not SUBSCRIPTION_STATE["expired"]:
+        RUNTIME_STATS["status"] = "running"
     record_event(
         f"Listening on {len(sources)} source channel(s) (push + 10s poll fallback)..."
     )
     poll_task = asyncio.create_task(poll_source_channels())
+    sub_task = asyncio.create_task(monitor_subscription_status())
     try:
         await client.run_until_disconnected()
     finally:
         poll_task.cancel()
+        sub_task.cancel()
 
 
 if __name__ == "__main__":
