@@ -9,7 +9,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import deque
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 
@@ -46,10 +46,7 @@ RAW_TARGETS = os.environ.get("TARGET_CHANNELS_JSON", "[]").strip()
 USER_UID = os.environ.get("USER_UID", "").strip()
 FIREBASE_PROJECT_ID = os.environ.get("FIREBASE_PROJECT_ID", "").strip()
 FIRESTORE_DATABASE_ID = os.environ.get("FIRESTORE_DATABASE_ID", "").strip()
-SUBSCRIPTION_CHECK_INTERVAL_SECONDS = 12 * 60 * 60
-SUBSCRIPTION_CHECK_TZ_OFFSET_MINUTES = int(
-    os.environ.get("SUBSCRIPTION_CHECK_TZ_OFFSET_MINUTES", "330") or "330"
-)
+SUBSCRIPTION_CHECK_INTERVAL_SECONDS = 300
 PORT = int(os.environ.get("PORT", "10000") or "10000")
 
 # Matches full http(s) URLs, t.me links, and bare domain/path links
@@ -271,23 +268,6 @@ def split_urls_by_bot(
     return diskwala_urls, terabox_urls
 
 
-def get_next_12h_check_dt(
-    now_utc: datetime | None = None, tz_offset_minutes: int = SUBSCRIPTION_CHECK_TZ_OFFSET_MINUTES
-) -> datetime:
-    """Return the next UTC datetime matching 12:00 AM or 12:00 PM in the target timezone."""
-    tz = timezone(timedelta(minutes=tz_offset_minutes))
-    current_utc = now_utc or datetime.now(timezone.utc)
-    local_now = current_utc.astimezone(tz)
-    midnight_today = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
-    noon_today = local_now.replace(hour=12, minute=0, second=0, microsecond=0)
-    midnight_tomorrow = midnight_today + timedelta(days=1)
-
-    for candidate in (noon_today, midnight_tomorrow):
-        if candidate > local_now:
-            return candidate.astimezone(timezone.utc)
-    return midnight_tomorrow.astimezone(timezone.utc)
-
-
 def build_subscription_status_url() -> str | None:
     if not (USER_UID and FIREBASE_PROJECT_ID and FIRESTORE_DATABASE_ID):
         return None
@@ -377,7 +357,6 @@ RUNTIME_STATS: dict = {
     "subscriptionStatus": "unconfigured" if not SUBSCRIPTION_STATE["enabled"] else "pending",
     "subscriptionExpiresAt": None,
     "subscriptionCheckedAt": None,
-    "nextSubscriptionCheckAt": None,
     "subscriptionExpired": False,
     "sourceChannelInput": RAW_SOURCE_CHANNEL,
     "sourceChannel2Input": RAW_SOURCE_CHANNEL_2,
@@ -1215,18 +1194,10 @@ async def main():
 
     async def monitor_subscription_status() -> None:
         while True:
-            next_check_utc = get_next_12h_check_dt()
-            RUNTIME_STATS["nextSubscriptionCheckAt"] = next_check_utc.isoformat()
-            delay = max(
-                1.0,
-                (next_check_utc - datetime.now(timezone.utc)).total_seconds(),
-            )
-            await asyncio.sleep(delay)
+            await asyncio.sleep(SUBSCRIPTION_CHECK_INTERVAL_SECONDS)
             await refresh_subscription_status(initial=False)
 
     await refresh_subscription_status(initial=True)
-    if SUBSCRIPTION_STATE["enabled"]:
-        RUNTIME_STATS["nextSubscriptionCheckAt"] = get_next_12h_check_dt().isoformat()
     if not SUBSCRIPTION_STATE["expired"]:
         RUNTIME_STATS["status"] = "running"
     record_event(
