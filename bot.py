@@ -46,6 +46,17 @@ RAW_TARGETS = os.environ.get("TARGET_CHANNELS_JSON", "[]").strip()
 USER_UID = os.environ.get("USER_UID", "").strip()
 FIREBASE_PROJECT_ID = os.environ.get("FIREBASE_PROJECT_ID", "").strip()
 FIRESTORE_DATABASE_ID = os.environ.get("FIRESTORE_DATABASE_ID", "").strip()
+APP_PUBLIC_URL = (
+    os.environ.get("APP_PUBLIC_URL", "https://teleflowcloud.unaux.com").strip().rstrip("/")
+    or "https://teleflowcloud.unaux.com"
+)
+PROMO_LANDING_URL = (
+    APP_PUBLIC_URL if APP_PUBLIC_URL.endswith("/start") else f"{APP_PUBLIC_URL}/start"
+)
+TRIAL_PROMO_FOOTER = (
+    f"\n\n⚡ Auto-Forwarded 24/7 via TeleFlow Cloud\n"
+    f"🔗 Start Free 3-Day Trial: {PROMO_LANDING_URL}"
+)
 SUBSCRIPTION_CHECK_INTERVAL_SECONDS = 300
 PORT = int(os.environ.get("PORT", "10000") or "10000")
 
@@ -347,6 +358,7 @@ ACTIVE_TARGETS = load_active_targets(RAW_TARGETS)
 SUBSCRIPTION_STATE: dict = {
     "enabled": bool(USER_UID and FIREBASE_PROJECT_ID and FIRESTORE_DATABASE_ID),
     "expired": False,
+    "planStatus": "unknown",
 }
 
 RUNTIME_STATS: dict = {
@@ -671,6 +683,17 @@ async def resolve_peer_safe(client: TelegramClient, peer: int | str, label: str)
     return None
 
 
+def apply_trial_branding(text: str, has_file: bool) -> str:
+    if SUBSCRIPTION_STATE.get("planStatus") != "trial":
+        return text
+    clean = text or ""
+    if "Auto-Forwarded 24/7 via TeleFlow Cloud" in clean:
+        return clean
+    if not clean.strip():
+        return TRIAL_PROMO_FOOTER.lstrip() if has_file else ""
+    return f"{clean}{TRIAL_PROMO_FOOTER}"
+
+
 async def send_to_target(
     client: TelegramClient,
     dest_entity,
@@ -679,6 +702,10 @@ async def send_to_target(
     final_text: str,
 ) -> bool:
     has_file = bool(downloaded_path and os.path.exists(downloaded_path))
+    if not has_file and not (final_text or "").strip():
+        record_event(f"Skipping empty post -> {dest_label} (no media or text)")
+        return False
+    final_text = apply_trial_branding(final_text, has_file)
     try:
         if has_file:
             if len(final_text) <= 1024:
@@ -1158,6 +1185,7 @@ async def main():
             was_expired = SUBSCRIPTION_STATE["expired"]
             is_expired = bool(data["expired"])
             SUBSCRIPTION_STATE["expired"] = is_expired
+            SUBSCRIPTION_STATE["planStatus"] = data["planStatus"]
             RUNTIME_STATS["subscriptionStatus"] = data["planStatus"]
             RUNTIME_STATS["subscriptionExpired"] = is_expired
             expiry_ms = data["expiryTimestamp"]
