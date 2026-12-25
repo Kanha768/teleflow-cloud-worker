@@ -54,7 +54,9 @@ PROMO_LANDING_URL = (
     APP_PUBLIC_URL if APP_PUBLIC_URL.endswith("/start") else f"{APP_PUBLIC_URL}/start"
 )
 TRIAL_PROMO_FOOTER = (
-    f"\n\n⚡ Auto-Forwarded 24/7 via TeleFlow Cloud\n"
+    f"\n\n⚡Post is Auto-Forwarded & Convert via TeleFlow Cloud\n"
+    f"Ab manual copy-paste aur link convert karne ki jhanjhat khatam!\n" 
+    f"TeleFlow Cloud ke saath sab kuch automatic karein\n"
     f"🔗 Start Free 3-Day Trial: {PROMO_LANDING_URL}"
 )
 SUBSCRIPTION_CHECK_INTERVAL_SECONDS = 300
