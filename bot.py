@@ -1,9 +1,11 @@
 import asyncio
+import gc
 import json
 import logging
 import os
 import re
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -11,7 +13,7 @@ import urllib.request
 from collections import deque
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Thread
+from threading import Lock, Thread
 
 from telethon import TelegramClient, events
 from telethon.errors import FloodWaitError, MediaCaptionTooLongError
@@ -40,6 +42,15 @@ API_HASH = os.environ.get("API_HASH", "").strip()
 SESSION_STRING = os.environ.get("SESSION_STRING", "").strip()
 RAW_SOURCE_CHANNEL = os.environ.get("SOURCE_CHANNEL", "").strip()
 RAW_SOURCE_CHANNEL_2 = os.environ.get("SOURCE_CHANNEL_2", "").strip()
+RAW_SOURCE_CHANNEL_3 = os.environ.get("SOURCE_CHANNEL_3", "").strip()
+RAW_SOURCE_CHANNEL_4 = os.environ.get("SOURCE_CHANNEL_4", "").strip()
+RAW_SOURCE_CHANNEL_5 = os.environ.get("SOURCE_CHANNEL_5", "").strip()
+RAW_SOURCE_CHANNEL_6 = os.environ.get("SOURCE_CHANNEL_6", "").strip()
+RAW_SOURCE_CHANNEL_7 = os.environ.get("SOURCE_CHANNEL_7", "").strip()
+RAW_SOURCE_CHANNEL_8 = os.environ.get("SOURCE_CHANNEL_8", "").strip()
+RAW_SOURCE_CHANNEL_9 = os.environ.get("SOURCE_CHANNEL_9", "").strip()
+RAW_SOURCE_CHANNEL_10 = os.environ.get("SOURCE_CHANNEL_10", "").strip()
+RAW_SOURCE_ROUTES = os.environ.get("SOURCE_ROUTES_JSON", "{}").strip()
 RAW_CONVERTER_BOT = os.environ.get("CONVERTER_BOT", "").strip()
 RAW_TERABOX_CONVERTER_BOT = os.environ.get("TERABOX_CONVERTER_BOT", "").strip()
 RAW_TARGETS = os.environ.get("TARGET_CHANNELS_JSON", "[]").strip()
@@ -54,9 +65,7 @@ PROMO_LANDING_URL = (
     APP_PUBLIC_URL if APP_PUBLIC_URL.endswith("/start") else f"{APP_PUBLIC_URL}/start"
 )
 TRIAL_PROMO_FOOTER = (
-    f"\n\n⚡Post is Auto-Forwarded & Convert via TeleFlow Cloud\n"
-    f"Ab manual copy-paste aur link convert karne ki jhanjhat khatam!\n" 
-    f"TeleFlow Cloud ke saath sab kuch automatic karein\n"
+    f"\n\n⚡ Auto-Forwarded 24/7 via TeleFlow Cloud\n"
     f"🔗 Start Free 3-Day Trial: {PROMO_LANDING_URL}"
 )
 SUBSCRIPTION_CHECK_INTERVAL_SECONDS = 300
@@ -168,12 +177,54 @@ def load_active_targets(raw_json: str) -> list[dict]:
                     "name": str(ch.get("name", peer)),
                     "rawId": str(ch.get("channelId", "")).strip(),
                     "peer": peer,
+                    "matchIds": peer_match_candidates(peer),
                 }
             )
         return active
     except Exception as exc:
         logger.error("Failed parsing TARGET_CHANNELS_JSON: %s", exc)
         return []
+
+
+def load_source_routes(raw_json: str) -> dict[str, set[int | str]]:
+    """Parse SOURCE_ROUTES_JSON mapping source1..source10 -> set of allowed target matchIds.
+    Sources absent from the map forward to all active target channels (backwards-compatible).
+    Sources explicitly mapped to [] skip forwarding.
+    """
+    if not raw_json:
+        return {}
+    try:
+        data = json.loads(raw_json)
+        if not isinstance(data, dict):
+            return {}
+        routes: dict[str, set[int | str]] = {}
+        for key in (
+            "source1",
+            "source2",
+            "source3",
+            "source4",
+            "source5",
+            "source6",
+            "source7",
+            "source8",
+            "source9",
+            "source10",
+        ):
+            if key not in data:
+                continue
+            val = data[key]
+            if not isinstance(val, list):
+                continue
+            allowed: set[int | str] = set()
+            for item in val:
+                peer = normalize_peer_value(str(item or ""))
+                if peer is not None:
+                    allowed |= peer_match_candidates(peer)
+            routes[key] = allowed
+        return routes
+    except Exception as exc:
+        logger.error("Failed parsing SOURCE_ROUTES_JSON: %s", exc)
+        return {}
 
 
 def is_sendable_media(msg) -> bool:
@@ -252,9 +303,13 @@ def apply_converted_reply(
     return bot_reply_text
 
 
+STATS_LOCK = Lock()
+
+
 def record_event(message: str) -> None:
     logger.info(message)
-    RUNTIME_STATS["recentEvents"].appendleft({"at": utc_now_iso(), "msg": message})
+    with STATS_LOCK:
+        RUNTIME_STATS["recentEvents"].appendleft({"at": utc_now_iso(), "msg": message})
 
 
 def is_terabox_url(url: str) -> bool:
@@ -353,8 +408,21 @@ def fetch_subscription_status_sync() -> tuple[str, dict | None, str | None]:
 
 CONVERTER_BOT = normalize_bot_username(RAW_CONVERTER_BOT)
 TERABOX_CONVERTER_BOT = normalize_bot_username(RAW_TERABOX_CONVERTER_BOT)
-SOURCE_PEER = normalize_peer_value(RAW_SOURCE_CHANNEL)
-SOURCE_PEER_2 = normalize_peer_value(RAW_SOURCE_CHANNEL_2)
+SOURCE_SPECS = [
+    ("source1", RAW_SOURCE_CHANNEL, normalize_peer_value(RAW_SOURCE_CHANNEL)),
+    ("source2", RAW_SOURCE_CHANNEL_2, normalize_peer_value(RAW_SOURCE_CHANNEL_2)),
+    ("source3", RAW_SOURCE_CHANNEL_3, normalize_peer_value(RAW_SOURCE_CHANNEL_3)),
+    ("source4", RAW_SOURCE_CHANNEL_4, normalize_peer_value(RAW_SOURCE_CHANNEL_4)),
+    ("source5", RAW_SOURCE_CHANNEL_5, normalize_peer_value(RAW_SOURCE_CHANNEL_5)),
+    ("source6", RAW_SOURCE_CHANNEL_6, normalize_peer_value(RAW_SOURCE_CHANNEL_6)),
+    ("source7", RAW_SOURCE_CHANNEL_7, normalize_peer_value(RAW_SOURCE_CHANNEL_7)),
+    ("source8", RAW_SOURCE_CHANNEL_8, normalize_peer_value(RAW_SOURCE_CHANNEL_8)),
+    ("source9", RAW_SOURCE_CHANNEL_9, normalize_peer_value(RAW_SOURCE_CHANNEL_9)),
+    ("source10", RAW_SOURCE_CHANNEL_10, normalize_peer_value(RAW_SOURCE_CHANNEL_10)),
+]
+SOURCE_PEER = SOURCE_SPECS[0][2]
+SOURCE_PEER_2 = SOURCE_SPECS[1][2]
+SOURCE_ROUTES = load_source_routes(RAW_SOURCE_ROUTES)
 ACTIVE_TARGETS = load_active_targets(RAW_TARGETS)
 
 SUBSCRIPTION_STATE: dict = {
@@ -377,6 +445,7 @@ RUNTIME_STATS: dict = {
     "sourceResolvedId": None,
     "sourceTitle": None,
     "sources": [],
+    "customRouteCount": len(SOURCE_ROUTES),
     "sourceLatestMsgId": None,
     "lastPollAt": None,
     "converterBot": f"@{CONVERTER_BOT}" if CONVERTER_BOT else None,
@@ -403,22 +472,53 @@ RUNTIME_STATS: dict = {
 # ---------------------------------------------------------------------------
 # Lightweight HTTP Health & Diagnostics Server (Render free Web Service)
 # ---------------------------------------------------------------------------
+MEDIA_TEMP_DIR = os.path.join(tempfile.gettempdir(), "teleflow_media")
+os.makedirs(MEDIA_TEMP_DIR, exist_ok=True)
+
+
+def clear_orphan_temp_files() -> None:
+    try:
+        for entry in os.listdir(MEDIA_TEMP_DIR):
+            path = os.path.join(MEDIA_TEMP_DIR, entry)
+            if os.path.isfile(path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
 class HealthHandler(BaseHTTPRequestHandler):
+    def send_cors_headers(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Accept, Content-Type")
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_cors_headers()
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
     def do_HEAD(self):
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Cache-Control", "no-store")
+        self.send_cors_headers()
         self.end_headers()
 
     def do_GET(self):
-        snapshot = {
-            **RUNTIME_STATS,
-            "recentEvents": list(RUNTIME_STATS["recentEvents"]),
-        }
+        with STATS_LOCK:
+            snapshot = {
+                **RUNTIME_STATS,
+                "recentEvents": list(RUNTIME_STATS["recentEvents"]),
+            }
         payload = json.dumps(snapshot, indent=2).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Cache-Control", "no-store")
+        self.send_cors_headers()
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
@@ -779,8 +879,8 @@ async def main():
             raise RuntimeError("API_HASH env var is missing.")
         if not SESSION_STRING:
             raise RuntimeError("SESSION_STRING env var is missing. Generate it in TeleFlow Cloud.")
-        if SOURCE_PEER is None and SOURCE_PEER_2 is None:
-            raise RuntimeError("SOURCE_CHANNEL env var is empty or invalid.")
+        if not any(peer is not None for _k, _raw, peer in SOURCE_SPECS):
+            raise RuntimeError("No valid SOURCE_CHANNEL env var configured.")
 
         client = TelegramClient(StringSession(SESSION_STRING), api_id, API_HASH)
         await client.connect()
@@ -804,34 +904,40 @@ async def main():
     except Exception as exc:
         logger.warning("get_dialogs warning (continuing): %s", exc)
 
-    # Build source channel registry (supports Source 1 + optional Source 2)
+    # Build source channel registry (supports up to 10 sources + per-source custom routes)
     sources: list[dict] = []
-    if SOURCE_PEER is not None:
+    seen_source_peers: set[int | str] = set()
+    for skey, sraw, speer in SOURCE_SPECS:
+        if speer is None or speer in seen_source_peers:
+            continue
+        seen_source_peers.add(speer)
         sources.append(
             {
-                "key": "source1",
-                "raw": RAW_SOURCE_CHANNEL,
-                "peer": SOURCE_PEER,
+                "key": skey,
+                "raw": sraw,
+                "peer": speer,
                 "entity": None,
                 "resolvedId": None,
                 "title": None,
-                "matchIds": peer_match_candidates(SOURCE_PEER),
+                "matchIds": peer_match_candidates(speer),
                 "lastSeenMsgId": 0,
             }
         )
-    if SOURCE_PEER_2 is not None and SOURCE_PEER_2 != SOURCE_PEER:
-        sources.append(
-            {
-                "key": "source2",
-                "raw": RAW_SOURCE_CHANNEL_2,
-                "peer": SOURCE_PEER_2,
-                "entity": None,
-                "resolvedId": None,
-                "title": None,
-                "matchIds": peer_match_candidates(SOURCE_PEER_2),
-                "lastSeenMsgId": 0,
-            }
-        )
+
+    resolved_targets: list[dict] = []
+
+    def get_routed_targets_for_source(source_key: str) -> list[dict]:
+        if source_key not in SOURCE_ROUTES:
+            return list(resolved_targets)
+        allowed_ids = SOURCE_ROUTES[source_key]
+        if not allowed_ids:
+            return []
+        matched: list[dict] = []
+        for t in resolved_targets:
+            t_match = t.get("matchIds") or peer_match_candidates(t["peer"])
+            if t_match & allowed_ids:
+                matched.append(t)
+        return matched
 
     def refresh_source_stats() -> None:
         RUNTIME_STATS["sources"] = [
@@ -841,6 +947,8 @@ async def main():
                 "resolvedId": s["resolvedId"],
                 "title": s["title"],
                 "lastSeenMsgId": s["lastSeenMsgId"],
+                "routeMode": "custom" if s["key"] in SOURCE_ROUTES else "all",
+                "routedTargets": len(get_routed_targets_for_source(s["key"])),
             }
             for s in sources
         ]
@@ -923,7 +1031,6 @@ async def main():
                 await converter_reply_queues[bkey].put(("edit", event.message))
 
     # Resolve active target channels
-    resolved_targets: list[dict] = []
     target_match_ids: set[int | str] = set()
     for t in ACTIVE_TARGETS:
         entity = await resolve_peer_safe(client, t["peer"], f"target:{t['name']}")
@@ -946,31 +1053,77 @@ async def main():
     if not resolved_targets:
         record_event("WARNING: No active target channels in TARGET_CHANNELS_JSON.")
 
+    # Update target matchIds with resolved peer IDs & refresh per-source routed counts
+    for t in resolved_targets:
+        if t["entity"] is not None:
+            t["matchIds"] = (t.get("matchIds") or set()) | peer_match_candidates(
+                get_peer_id(t["entity"])
+            )
+    refresh_source_stats()
+
     processed_keys: set[tuple[str, int]] = set()
-    processed_order: deque[tuple[str, int]] = deque(maxlen=1000)
+    processed_order: deque[tuple[str, int]] = deque(maxlen=10000)
 
     def mark_processed(source_key: str, msg_id: int) -> bool:
         key = (source_key, msg_id)
         if key in processed_keys:
             return False
-        if len(processed_order) >= 1000:
+        if len(processed_order) >= 10000:
             evicted = processed_order.popleft()
             processed_keys.discard(evicted)
         processed_order.append(key)
         processed_keys.add(key)
         return True
 
-    async def process_source_message(
+    # Lightweight strict-FIFO ID queue: holds up to 5,000 pending posts using only
+    # tiny (src, msg_id, chat_id, via) tuples (~<100 KB per 1,000 posts) instead of
+    # full Telethon Message objects/media, keeping Render Free Tier (512 MB RAM) flat.
+    MAX_QUEUE_SIZE = 5000
+    post_queue: asyncio.Queue = asyncio.Queue(maxsize=MAX_QUEUE_SIZE)
+    clear_orphan_temp_files()
+    RUNTIME_STATS["queueSize"] = 0
+
+    def enqueue_source_message(
         src: dict, msg, chat_id: int | str | None, via: str = "push"
-    ) -> None:
+    ) -> bool:
         msg_id = getattr(msg, "id", 0)
-        if not msg_id or not mark_processed(src["key"], msg_id):
-            return
+        if not msg_id:
+            return True
+        if (src["key"], msg_id) in processed_keys:
+            return True
+        if post_queue.full():
+            record_event(
+                f"WARNING: Queue full ({MAX_QUEUE_SIZE}) — pausing enqueue at {src['key']} msg_id={msg_id}; will retry on next poll."
+            )
+            return False
+        mark_processed(src["key"], msg_id)
         if msg_id > src["lastSeenMsgId"]:
             src["lastSeenMsgId"] = msg_id
             if src["key"] == "source1":
                 RUNTIME_STATS["sourceLatestMsgId"] = msg_id
             refresh_source_stats()
+        try:
+            post_queue.put_nowait((src, msg_id, chat_id, via))
+            qsize = post_queue.qsize()
+            RUNTIME_STATS["queueSize"] = qsize
+            if qsize == 2 or qsize % 25 == 0:
+                record_event(
+                    f"Burst queue active: {qsize} post(s) waiting in line (strict 1-by-1 FIFO)."
+                )
+            return True
+        except asyncio.QueueFull:
+            processed_keys.discard((src["key"], msg_id))
+            record_event(
+                f"WARNING: Queue full ({MAX_QUEUE_SIZE}) — deferred {src['key']} msg_id={msg_id}."
+            )
+            return False
+
+    async def process_source_message(
+        src: dict, msg, chat_id: int | str | None, via: str = "push"
+    ) -> None:
+        msg_id = getattr(msg, "id", 0)
+        if not msg_id:
+            return
 
         RUNTIME_STATS["postsSeen"] += 1
         RUNTIME_STATS["lastPostAt"] = utc_now_iso()
@@ -981,9 +1134,16 @@ async def main():
             )
             return
 
+        routed_targets = get_routed_targets_for_source(src["key"])
+        if not routed_targets:
+            record_event(
+                f"Skipped {src['key']} msg_id={msg_id} (no active target channels routed to this source)."
+            )
+            return
+
         original_text, urls = extract_text_and_urls(msg)
         record_event(
-            f"{src['key']} msg_id={msg_id} via={via} (chat={chat_id}, urls={len(urls)}, media={is_sendable_media(msg)})"
+            f"{src['key']} msg_id={msg_id} via={via} (chat={chat_id}, urls={len(urls)}, media={is_sendable_media(msg)}, targets={len(routed_targets)})"
         )
 
         # Lazily resolve configured converter bots if startup resolution missed them
@@ -1039,7 +1199,7 @@ async def main():
         try:
             if is_sendable_media(msg):
                 try:
-                    downloaded_path = await client.download_media(msg)
+                    downloaded_path = await client.download_media(msg, file=MEDIA_TEMP_DIR)
                     if downloaded_path:
                         record_event(
                             f"Downloaded media for {src['key']} msg_id={msg_id}: {os.path.basename(downloaded_path)}"
@@ -1055,7 +1215,7 @@ async def main():
                     )
 
             send_index = 0
-            for target in resolved_targets:
+            for target in routed_targets:
                 dest_entity = target["entity"]
                 if dest_entity is None:
                     dest_entity = await resolve_peer_safe(
@@ -1091,9 +1251,66 @@ async def main():
                     logger.warning(
                         "Failed deleting temp file %s: %s", downloaded_path, rm_exc
                     )
+            clear_orphan_temp_files()
+            gc.collect()
 
         if sent_any:
             RUNTIME_STATS["lastForwardedAt"] = utc_now_iso()
+
+    async def run_post_queue() -> None:
+        while True:
+            src, msg_id, chat_id, via = await post_queue.get()
+            RUNTIME_STATS["queueSize"] = post_queue.qsize()
+            msg = None
+            try:
+                if src["entity"] is None:
+                    ent = await resolve_peer_safe(client, src["peer"], "SOURCE_CHANNEL")
+                    if ent is not None:
+                        resolved_id = get_peer_id(ent)
+                        src["entity"] = ent
+                        src["resolvedId"] = resolved_id
+                        src["title"] = getattr(ent, "title", None) or str(resolved_id)
+                        src["matchIds"] |= peer_match_candidates(resolved_id)
+                        refresh_source_stats()
+                if src["entity"] is None:
+                    record_event(
+                        f"WARNING: Could not resolve {src['key']} to fetch msg_id={msg_id}; skipping."
+                    )
+                    continue
+
+                # Fetch strictly ONE message fresh right before processing (keeps RAM flat)
+                try:
+                    msg = await client.get_messages(src["entity"], ids=msg_id)
+                except FloodWaitError as fw_exc:
+                    wait_s = min(int(getattr(fw_exc, "seconds", 10)) + 2, 120)
+                    record_event(
+                        f"Telegram FloodWait fetching {src['key']} msg_id={msg_id}; waiting {wait_s}s."
+                    )
+                    await asyncio.sleep(wait_s)
+                    msg = await client.get_messages(src["entity"], ids=msg_id)
+
+                if msg is None:
+                    record_event(
+                        f"Skipped {src['key']} msg_id={msg_id} (deleted before processing)."
+                    )
+                    continue
+
+                await process_source_message(src, msg, chat_id, via=via)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                RUNTIME_STATS["lastError"] = f"Post processing error: {exc}"
+                record_event(
+                    f"WARNING: Error handling {src['key']} msg_id={msg_id}: {exc}"
+                )
+            finally:
+                msg = None
+                clear_orphan_temp_files()
+                gc.collect()
+                post_queue.task_done()
+                RUNTIME_STATS["queueSize"] = post_queue.qsize()
+            # Breather after file cleanup & GC keeps RAM flat and avoids Telegram FloodWait
+            await asyncio.sleep(1.5)
 
     @client.on(events.NewMessage())
     async def on_source_post(event):
@@ -1119,7 +1336,7 @@ async def main():
         # Guard against accidentally setting source == target
         if chat_id in target_match_ids and event.out:
             return
-        await process_source_message(matched_src, event.message, chat_id, via="push")
+        enqueue_source_message(matched_src, event.message, chat_id, via="push")
 
     async def poll_source_channels() -> None:
         # Initialize cursors at the latest existing post so we don't replay history
@@ -1161,14 +1378,37 @@ async def main():
                                 RUNTIME_STATS["sourceLatestMsgId"] = latest[0].id
                             refresh_source_stats()
                         continue
-                    new_msgs = await client.get_messages(
-                        src["entity"], min_id=src["lastSeenMsgId"], limit=20
-                    )
-                    for msg in sorted(new_msgs, key=lambda m: getattr(m, "id", 0)):
-                        if getattr(msg, "id", 0) > src["lastSeenMsgId"]:
-                            await process_source_message(
-                                src, msg, src["resolvedId"] or src["peer"], via="poll"
-                            )
+                    for _ in range(50):
+                        if post_queue.full():
+                            break
+                        new_msgs = await client.get_messages(
+                            src["entity"],
+                            min_id=src["lastSeenMsgId"],
+                            limit=100,
+                            reverse=True,
+                        )
+                        if not new_msgs:
+                            break
+                        batch_count = len(new_msgs)
+                        queue_blocked = False
+                        advanced = False
+                        for msg in new_msgs:
+                            m_id = getattr(msg, "id", 0)
+                            if m_id > src["lastSeenMsgId"]:
+                                if not enqueue_source_message(
+                                    src,
+                                    msg,
+                                    src["resolvedId"] or src["peer"],
+                                    via="poll",
+                                ):
+                                    queue_blocked = True
+                                    break
+                                advanced = True
+                        del new_msgs
+                        gc.collect()
+                        if queue_blocked or not advanced or batch_count < 100:
+                            break
+                        await asyncio.sleep(0.2)
                 except Exception as exc:
                     logger.warning("Source polling error (%s): %s", src["key"], exc)
 
@@ -1233,11 +1473,13 @@ async def main():
     record_event(
         f"Listening on {len(sources)} source channel(s) (push + 10s poll fallback)..."
     )
+    queue_task = asyncio.create_task(run_post_queue())
     poll_task = asyncio.create_task(poll_source_channels())
     sub_task = asyncio.create_task(monitor_subscription_status())
     try:
         await client.run_until_disconnected()
     finally:
+        queue_task.cancel()
         poll_task.cancel()
         sub_task.cancel()
 
