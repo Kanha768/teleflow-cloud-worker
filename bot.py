@@ -53,6 +53,8 @@ RAW_SOURCE_CHANNEL_10 = os.environ.get("SOURCE_CHANNEL_10", "").strip()
 RAW_SOURCE_ROUTES = os.environ.get("SOURCE_ROUTES_JSON", "{}").strip()
 RAW_CONVERTER_BOT = os.environ.get("CONVERTER_BOT", "").strip()
 RAW_TERABOX_CONVERTER_BOT = os.environ.get("TERABOX_CONVERTER_BOT", "").strip()
+RAW_BACKUP_CHANNEL_1 = os.environ.get("BACKUP_CHANNEL_1", "").strip()
+RAW_BACKUP_CHANNEL_2 = os.environ.get("BACKUP_CHANNEL_2", "").strip()
 RAW_TARGETS = os.environ.get("TARGET_CHANNELS_JSON", "[]").strip()
 USER_UID = os.environ.get("USER_UID", "").strip()
 FIREBASE_PROJECT_ID = os.environ.get("FIREBASE_PROJECT_ID", "").strip()
@@ -87,6 +89,32 @@ TERABOX_URL_RE = re.compile(
 
 TRANSIENT_BOT_RE = re.compile(
     r"(processing|converting|please wait|generating|fetching|loading|shortening|working on it|wait a (?:sec|second|moment)|⏳|🔄)",
+    re.IGNORECASE,
+)
+
+TELEGRAM_URL_RE = re.compile(
+    r"(?:https?://(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)(?:/\S*)?|(?<!\w)(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/\S+|tg://\S+)",
+    re.IGNORECASE,
+)
+
+MENTION_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])@[A-Za-z][A-Za-z0-9_]{2,31}\b"
+)
+
+DANGLING_PROMO_LINE_RE = re.compile(
+    r"^\s*(?:"
+    r"join(?:\s+(?:our|now|here|us|fast|more|for|new|daily|all|main|backup|channel|group|telegram|tg|link|links|below))*"
+    r"|backup(?:\s*(?:channel|link|group|id))?\s*\d*"
+    r"|telegram(?:\s*(?:channel|group|link|id))?"
+    r"|tg(?:\s*(?:channel|group|link|id))?"
+    r"|channel(?:\s*(?:link|id))?"
+    r"|follow(?:\s+(?:us|me|here|now|for))*"
+    r"|credit(?:\s*to)?|credits?"
+    r"|source|via|admin|contact|owner|dm(?:\s+(?:for|me|now))?|promo(?:tion)?|ads?"
+    r"|subscribe(?:\s+(?:to|now|here|channel))*"
+    r"|for\s+more(?:\s+(?:videos?|links?|updates?|content))*"
+    r"|share(?:\s+(?:and|&)\s+join)?"
+    r")[\s:;\-–—|•·~=>👉👇➡️🔗📢📲⚡🔥✨⭐💥🎉🚀✅🆕]*$",
     re.IGNORECASE,
 )
 
@@ -267,8 +295,10 @@ def extract_text_and_urls(msg) -> tuple[str, list[str]]:
             seen.add(cleaned)
             unique_urls.append(cleaned)
 
-    # Include hidden hyperlink / inline-button URLs in text if not visibly present
-    missing_urls = [u for u in unique_urls if u not in text]
+    # Include hidden hyperlink / inline-button non-Telegram URLs in text if not visibly present
+    missing_urls = [
+        u for u in unique_urls if u not in text and not is_telegram_url(u)
+    ]
     if missing_urls:
         suffix = "\n".join(missing_urls)
         text = f"{text}\n\n{suffix}".strip() if text else suffix
@@ -308,11 +338,11 @@ def pick_replacement_urls(original_urls: list[str], bot_reply_urls: list[str]) -
     dw_only = [u for u in bot_reply_urls if is_diskwala_url(u)]
     if len(dw_only) == len(original_urls):
         return dw_only
-    # Next prefer non-Telegram links (exclude t.me bot/channel promos)
-    non_tg = [u for u in bot_reply_urls if "t.me/" not in u.lower()]
+    # Next prefer non-Telegram links (exclude t.me / telegram.me / tg:// promos)
+    non_tg = [u for u in bot_reply_urls if not is_telegram_url(u)]
     if len(non_tg) == len(original_urls):
         return non_tg
-    # Fallback: use DiskWala links if present, else non-t.me, else raw bot_reply_urls
+    # Fallback: use DiskWala links if present, else non-Telegram links, else raw bot_reply_urls
     return dw_only or non_tg or list(bot_reply_urls)
 
 
@@ -361,6 +391,79 @@ def record_event(message: str) -> None:
     logger.info(message)
     with STATS_LOCK:
         RUNTIME_STATS["recentEvents"].appendleft({"at": utc_now_iso(), "msg": message})
+
+
+def is_telegram_url(url: str) -> bool:
+    return bool(TELEGRAM_URL_RE.search(url or ""))
+
+
+def normalize_backup_channel_url(raw: str) -> str:
+    value = (raw or "").strip()
+    if not value:
+        return ""
+    if re.fullmatch(r"@[A-Za-z][A-Za-z0-9_]{3,31}", value):
+        return f"https://t.me/{value.lstrip('@')}"
+    if re.match(r"^(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/", value, flags=re.IGNORECASE):
+        stripped = re.sub(r"^www\.", "", value, flags=re.IGNORECASE)
+        return f"https://{stripped}"
+    if re.match(r"^http://(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/", value, flags=re.IGNORECASE):
+        return re.sub(r"^http://", "https://", value, flags=re.IGNORECASE)
+    return value
+
+
+def strip_telegram_links_and_mentions(text: str) -> str:
+    """Remove all Telegram channel/invite links and @username mentions from post text,
+    while preserving the original post text and DiskWala/TeraBox links.
+    """
+    if not text:
+        return ""
+    cleaned_lines: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line
+        had_tg = bool(TELEGRAM_URL_RE.search(line))
+        if had_tg:
+            line = TELEGRAM_URL_RE.sub("", line)
+        had_mention = bool(MENTION_RE.search(line))
+        if had_mention:
+            line = MENTION_RE.sub("", line)
+        modified = had_tg or had_mention
+        # Clean stray inline separators/spacing left behind where a link or @handle was removed
+        line = re.sub(r"[ \t]{2,}", " ", line).strip()
+        if modified:
+            line = re.sub(r"^[\s:;,\-–—|•·~]+|[\s:;,\-–—|•·~]+$", "", line).strip()
+            if not line:
+                continue
+            if not re.search(r"[A-Za-z0-9\u0900-\u097F]", line):
+                continue
+            if DANGLING_PROMO_LINE_RE.match(line):
+                continue
+        elif DANGLING_PROMO_LINE_RE.match(line) and re.search(r"[:\-–—|]\s*$", line):
+            continue
+        cleaned_lines.append(line)
+
+    result = "\n".join(cleaned_lines)
+    result = re.sub(r"\n{3,}", "\n\n", result).strip()
+    return result
+
+
+def append_backup_channels(
+    text: str,
+    backup1: str | None = None,
+    backup2: str | None = None,
+) -> str:
+    """Append Backup Channel 1 and Backup Channel 2 links to every forwarded post."""
+    b1 = BACKUP_CHANNEL_1 if backup1 is None else normalize_backup_channel_url(backup1)
+    b2 = BACKUP_CHANNEL_2 if backup2 is None else normalize_backup_channel_url(backup2)
+    base = (text or "").strip()
+    footer_lines: list[str] = []
+    if b1 and b1 not in base:
+        footer_lines.append(f"Join Backup Channel 1: {b1}")
+    if b2 and b2 not in base:
+        footer_lines.append(f"Join Backup Channel 2: {b2}")
+    if not footer_lines:
+        return base
+    footer = "\n".join(footer_lines)
+    return f"{base}\n\n{footer}".strip() if base else footer
 
 
 def is_diskwala_url(url: str) -> bool:
@@ -474,6 +577,8 @@ def fetch_subscription_status_sync() -> tuple[str, dict | None, str | None]:
 
 CONVERTER_BOT = normalize_bot_username(RAW_CONVERTER_BOT)
 TERABOX_CONVERTER_BOT = normalize_bot_username(RAW_TERABOX_CONVERTER_BOT)
+BACKUP_CHANNEL_1 = normalize_backup_channel_url(RAW_BACKUP_CHANNEL_1)
+BACKUP_CHANNEL_2 = normalize_backup_channel_url(RAW_BACKUP_CHANNEL_2)
 SOURCE_SPECS = [
     ("source1", RAW_SOURCE_CHANNEL, normalize_peer_value(RAW_SOURCE_CHANNEL)),
     ("source2", RAW_SOURCE_CHANNEL_2, normalize_peer_value(RAW_SOURCE_CHANNEL_2)),
@@ -520,6 +625,8 @@ RUNTIME_STATS: dict = {
     "teraboxConverterBot": f"@{TERABOX_CONVERTER_BOT}" if TERABOX_CONVERTER_BOT else None,
     "teraboxConverterBotId": None,
     "teraboxConverterResolved": False,
+    "backupChannel1Set": bool(BACKUP_CHANNEL_1),
+    "backupChannel2Set": bool(BACKUP_CHANNEL_2),
     "activeTargets": len(ACTIVE_TARGETS),
     "resolvedTargets": [],
     "postsSeen": 0,
@@ -1227,6 +1334,9 @@ async def main():
             )
             return
 
+        # Strip all source Telegram channel links & @usernames before conversion/forwarding
+        original_text = strip_telegram_links_and_mentions(original_text)
+
         record_event(
             f"{src['key']} msg_id={msg_id} via={via} (chat={chat_id}, urls={len(eligible_urls)}/{len(urls)}, media={is_sendable_media(msg)}, targets={len(routed_targets)})"
         )
@@ -1278,6 +1388,11 @@ async def main():
 
         if was_converted:
             RUNTIME_STATS["postsConverted"] += 1
+
+        # Guarantee zero Telegram links or @usernames leak from either source or converter bot,
+        # then always append Backup Channel 1 & Backup Channel 2 links.
+        converted_text = strip_telegram_links_and_mentions(converted_text)
+        converted_text = append_backup_channels(converted_text)
 
         downloaded_path: str | None = None
         sent_any = False
@@ -1552,6 +1667,10 @@ async def main():
             await asyncio.sleep(SUBSCRIPTION_CHECK_INTERVAL_SECONDS)
             await refresh_subscription_status(initial=False)
 
+    configured_backups = sum(1 for url in (BACKUP_CHANNEL_1, BACKUP_CHANNEL_2) if url)
+    record_event(
+        f"Optional backup channel links configured: {configured_backups}/2"
+    )
     await refresh_subscription_status(initial=True)
     if not SUBSCRIPTION_STATE["expired"]:
         RUNTIME_STATS["status"] = "running"
