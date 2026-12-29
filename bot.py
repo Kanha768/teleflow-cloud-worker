@@ -78,6 +78,8 @@ URL_REGEX = re.compile(
     re.IGNORECASE,
 )
 
+DISKWALA_URL_RE = re.compile(r"diskwala", re.IGNORECASE)
+
 TERABOX_URL_RE = re.compile(
     r"(?:terabox|1024tera|freeterabox|terashare|mirrobox|nephobox|4funbox|momerybox|tibibox|terafileshare)",
     re.IGNORECASE,
@@ -283,6 +285,37 @@ def is_transient_bot_status(text: str, urls: list[str]) -> bool:
     return bool(TRANSIENT_BOT_RE.search(cleaned)) and len(cleaned) <= 220
 
 
+def replace_url_in_text(text: str, old_url: str, new_url: str) -> str:
+    """Replace old_url in text (exact first, then scheme-optional / case-insensitive)."""
+    if not text or not old_url or not new_url:
+        return text
+    if old_url in text:
+        return text.replace(old_url, new_url)
+    bare_old = re.sub(r"^https?://", "", old_url, flags=re.IGNORECASE)
+    pattern = re.compile(r"(?:https?://)?" + re.escape(bare_old), re.IGNORECASE)
+    return pattern.sub(lambda _m: new_url, text)
+
+
+def pick_replacement_urls(original_urls: list[str], bot_reply_urls: list[str]) -> list[str]:
+    """Select the converted URLs from the bot reply without letting t.me promo links
+    break 1-to-1 replacement or wipe out the original post text.
+    """
+    if not bot_reply_urls:
+        return []
+    if len(bot_reply_urls) == len(original_urls):
+        return list(bot_reply_urls)
+    # Prefer DiskWala links if the bot appended extra promo/group links
+    dw_only = [u for u in bot_reply_urls if is_diskwala_url(u)]
+    if len(dw_only) == len(original_urls):
+        return dw_only
+    # Next prefer non-Telegram links (exclude t.me bot/channel promos)
+    non_tg = [u for u in bot_reply_urls if "t.me/" not in u.lower()]
+    if len(non_tg) == len(original_urls):
+        return non_tg
+    # Fallback: use DiskWala links if present, else non-t.me, else raw bot_reply_urls
+    return dw_only or non_tg or list(bot_reply_urls)
+
+
 def apply_converted_reply(
     original_text: str,
     original_urls: list[str],
@@ -290,17 +323,35 @@ def apply_converted_reply(
     bot_reply_urls: list[str],
 ) -> str:
     """
-    If the converter bot returned the same number of links as we sent (e.g. just
-    converted URLs), replace each original URL in-place so the caption/title is
-    preserved. Otherwise, use the bot's full formatted reply.
+    Always preserve the original post's text/caption while swapping the original
+    link(s) for the converted link(s). Never replace the original caption with
+    the converter bot's promo/reply text when original_text is present.
     """
-    if bot_reply_urls and len(bot_reply_urls) == len(original_urls) and original_text:
-        updated = original_text
-        for old_url, new_url in zip(original_urls, bot_reply_urls):
-            updated = updated.replace(old_url, new_url)
-        if updated != original_text:
-            return updated
-    return bot_reply_text
+    if not original_text:
+        return bot_reply_text
+
+    replacement_urls = pick_replacement_urls(original_urls, bot_reply_urls)
+    if not replacement_urls:
+        return original_text
+
+    updated = original_text
+    pair_count = min(len(original_urls), len(replacement_urls))
+    for old_url, new_url in zip(original_urls[:pair_count], replacement_urls[:pair_count]):
+        updated = replace_url_in_text(updated, old_url, new_url)
+
+    # If the bot returned extra converted links beyond original_urls, append them
+    if len(replacement_urls) > len(original_urls):
+        extras = [u for u in replacement_urls[len(original_urls):] if u not in updated]
+        if extras:
+            updated = f"{updated}\n" + "\n".join(extras)
+
+    # Ensure every selected converted URL actually appears if replacement missed it
+    if updated == original_text:
+        missing = [u for u in replacement_urls if u not in updated]
+        if missing:
+            updated = f"{original_text}\n\n" + "\n".join(missing)
+
+    return updated
 
 
 STATS_LOCK = Lock()
@@ -312,8 +363,23 @@ def record_event(message: str) -> None:
         RUNTIME_STATS["recentEvents"].appendleft({"at": utc_now_iso(), "msg": message})
 
 
+def is_diskwala_url(url: str) -> bool:
+    return bool(DISKWALA_URL_RE.search(url or ""))
+
+
 def is_terabox_url(url: str) -> bool:
     return bool(TERABOX_URL_RE.search(url or ""))
+
+
+def filter_convertible_urls(urls: list[str], has_terabox_bot: bool) -> list[str]:
+    """Keep only DiskWala links (and TeraBox links when a TeraBox->DiskWala bot is set).
+    Ignores t.me promo links, @usernames, and photo/text-only posts without a DiskWala link.
+    """
+    matched: list[str] = []
+    for u in urls:
+        if is_diskwala_url(u) or (has_terabox_bot and is_terabox_url(u)):
+            matched.append(u)
+    return matched
 
 
 def split_urls_by_bot(
@@ -457,6 +523,7 @@ RUNTIME_STATS: dict = {
     "activeTargets": len(ACTIVE_TARGETS),
     "resolvedTargets": [],
     "postsSeen": 0,
+    "postsSkippedNoLink": 0,
     "postsSentToBot": 0,
     "postsConverted": 0,
     "postsForwarded": 0,
@@ -715,10 +782,10 @@ async def convert_via_bot(
                         original_text, urls, reply_text2, reply_urls2
                     )
                     return final_text2, True
-                if ok2 and reply_text2:
+                if ok2 and reply_text2 and not original_text.strip():
                     return reply_text2, True
 
-            if ok and reply_text and allow_full_text_fallback:
+            if ok and reply_text and allow_full_text_fallback and not original_text.strip():
                 return reply_text, True
 
             RUNTIME_STATS["lastError"] = (
@@ -840,11 +907,19 @@ async def send_to_target(
         await asyncio.sleep(min(exc.seconds, 30))
         try:
             if has_file:
-                await client.send_file(
-                    dest_entity,
-                    file=downloaded_path,
-                    caption=final_text[:1024],
-                )
+                if len(final_text) <= 1024:
+                    await client.send_file(
+                        dest_entity,
+                        file=downloaded_path,
+                        caption=final_text,
+                    )
+                else:
+                    await client.send_file(
+                        dest_entity,
+                        file=downloaded_path,
+                        caption="",
+                    )
+                    await client.send_message(dest_entity, final_text, link_preview=True)
             elif final_text:
                 await client.send_message(dest_entity, final_text, link_preview=True)
             else:
@@ -1142,8 +1217,18 @@ async def main():
             return
 
         original_text, urls = extract_text_and_urls(msg)
+        eligible_urls = filter_convertible_urls(
+            urls, has_terabox_bot=bool(bot_usernames["terabox"])
+        )
+        if not eligible_urls:
+            RUNTIME_STATS["postsSkippedNoLink"] += 1
+            record_event(
+                f"Skipped {src['key']} msg_id={msg_id} (no DiskWala link — photo/text/username-only post ignored)."
+            )
+            return
+
         record_event(
-            f"{src['key']} msg_id={msg_id} via={via} (chat={chat_id}, urls={len(urls)}, media={is_sendable_media(msg)}, targets={len(routed_targets)})"
+            f"{src['key']} msg_id={msg_id} via={via} (chat={chat_id}, urls={len(eligible_urls)}/{len(urls)}, media={is_sendable_media(msg)}, targets={len(routed_targets)})"
         )
 
         # Lazily resolve configured converter bots if startup resolution missed them
@@ -1151,7 +1236,7 @@ async def main():
         terabox_entity = await ensure_bot_resolved("terabox")
 
         diskwala_urls, terabox_urls = split_urls_by_bot(
-            urls,
+            eligible_urls,
             has_diskwala_bot=bool(bot_usernames["diskwala"]),
             has_terabox_bot=bool(bot_usernames["terabox"]),
         )
